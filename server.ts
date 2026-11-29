@@ -3,20 +3,24 @@ import path from "path";
 import fs from "fs";
 import os from "os";
 import crypto from "crypto";
+import zlib from "zlib";
 import { createServer as createViteServer } from "vite";
 import { createClient } from "@supabase/supabase-js";
 
 const PAGE_SIZE = 30000;
-const DYNAMIC_SHEET_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes for WO, PO, ANOMALI, VCC_DATA
-const MASTER_SHEET_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes for REGU, PETUGAS
+const DYNAMIC_SHEET_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes fresh TTL for WO, PO, ANOMALI, VCC_DATA
+const MASTER_SHEET_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes fresh TTL for REGU, PETUGAS
+const STALE_GRACE_MS = 60 * 60 * 1000; // Serve stale cache immediately up to 1h while revalidating in background
 const UPSTREAM_MIN_GAP_MS = 450; // Pace upstream Google Sheets requests to avoid burst 429s
 const DEFAULT_429_COOLDOWN_MS = 30 * 1000;
 const DISK_CACHE_DIR = path.join(os.tmpdir(), "yandal-sheets-cache");
 
 interface SheetCacheEntry {
   csvText: string;
-  records: string[];
+  recordOffsets: Int32Array | null;
+  gzipBuf?: Buffer;
   fetchedAt: number;
+  etag: string;
 }
 
 const sheetCache = new Map<string, SheetCacheEntry>();
@@ -24,6 +28,24 @@ const inFlightSheetFetches = new Map<string, Promise<SheetCacheEntry>>();
 let upstreamQueueTail: Promise<void> = Promise.resolve();
 let lastUpstreamRequestAt = 0;
 let rateLimitedUntil = 0;
+
+function makeEtag(fetchedAt: number, length: number): string {
+  return `W/"${fetchedAt}-${length}"`;
+}
+
+function getEntryRecordOffsets(entry: SheetCacheEntry): Int32Array {
+  if (!entry.recordOffsets) {
+    entry.recordOffsets = indexCsvRecordOffsets(entry.csvText);
+  }
+  return entry.recordOffsets;
+}
+
+function getEntryGzip(entry: SheetCacheEntry): Buffer {
+  if (!entry.gzipBuf) {
+    entry.gzipBuf = zlib.gzipSync(Buffer.from(entry.csvText, "utf8"), { level: 6 });
+  }
+  return entry.gzipBuf;
+}
 
 function getCacheTtlForSheet(sheetName?: string): number {
   const upper = String(sheetName || "").trim().toUpperCase();
@@ -56,8 +78,9 @@ function readDiskCache(targetUrl: string): SheetCacheEntry | null {
     }
     const entry: SheetCacheEntry = {
       csvText,
-      records: splitCsvRecords(csvText),
+      recordOffsets: null,
       fetchedAt,
+      etag: makeEtag(fetchedAt, csvText.length),
     };
     sheetCache.set(targetUrl, entry);
     return entry;
@@ -97,29 +120,59 @@ async function waitForUpstreamSlot(): Promise<void> {
   }
 }
 
-function splitCsvRecords(csvText: string): string[] {
-  const records: string[] = [];
+function hasNonWhitespace(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    if (text.charCodeAt(i) > 32) return true;
+  }
+  return text.slice(start, end).trim().length > 0;
+}
+
+function indexCsvRecordOffsets(csvText: string): Int32Array {
+  const offsets: number[] = [];
   let start = 0;
   let inQuotes = false;
-  for (let i = 0; i < csvText.length; i++) {
+  const len = csvText.length;
+  for (let i = 0; i < len; i++) {
     const ch = csvText.charCodeAt(i);
     if (ch === 34) {
-      if (inQuotes && i + 1 < csvText.length && csvText.charCodeAt(i + 1) === 34) {
+      if (inQuotes && i + 1 < len && csvText.charCodeAt(i + 1) === 34) {
         i++;
       } else {
         inQuotes = !inQuotes;
       }
     } else if (ch === 10 && !inQuotes) {
-      const rec = csvText.slice(start, i).replace(/\r$/, "");
-      if (rec.trim().length > 0) records.push(rec);
+      const end = i > start && csvText.charCodeAt(i - 1) === 13 ? i - 1 : i;
+      if (hasNonWhitespace(csvText, start, end)) {
+        offsets.push(start, end);
+      }
       start = i + 1;
     }
   }
-  if (start < csvText.length) {
-    const rec = csvText.slice(start).replace(/\r$/, "");
-    if (rec.trim().length > 0) records.push(rec);
+  if (start < len) {
+    const end = len > start && csvText.charCodeAt(len - 1) === 13 ? len - 1 : len;
+    if (hasNonWhitespace(csvText, start, end)) {
+      offsets.push(start, end);
+    }
   }
-  return records;
+  return Int32Array.from(offsets);
+}
+
+function buildCsvPageFromOffsets(csvText: string, offsets: Int32Array, page: number, pageSize: number): { body: string; totalPages: number } | null {
+  const recordCount = offsets.length >>> 1;
+  if (recordCount === 0) return null;
+  const dataCount = Math.max(0, recordCount - 1);
+  const totalPages = Math.max(1, Math.ceil(dataCount / pageSize));
+  const header = csvText.slice(offsets[0], offsets[1]);
+  if (page >= totalPages) {
+    return { body: header, totalPages };
+  }
+  const startIdx = 1 + page * pageSize;
+  const endIdx = Math.min(recordCount, startIdx + pageSize);
+  const parts: string[] = [header];
+  for (let idx = startIdx; idx < endIdx; idx++) {
+    parts.push(csvText.slice(offsets[idx * 2], offsets[idx * 2 + 1]));
+  }
+  return { body: parts.join("\n"), totalPages };
 }
 
 class UpstreamHttpError extends Error {
@@ -175,7 +228,7 @@ async function fetchUpstreamSheetWithRetries(targetUrl: string, hasStaleCache: b
         lastError = new UpstreamHttpError(`HTTP status ${response.status}`, response.status);
       } else {
         const contentType = String(response.headers.get("content-type") || "").toLowerCase();
-        bodyTimer = setTimeout(() => controller.abort(), 45000);
+        bodyTimer = setTimeout(() => controller.abort(), 65000);
         const csvText = await response.text();
         if (bodyTimer) {
           clearTimeout(bodyTimer);
@@ -184,10 +237,12 @@ async function fetchUpstreamSheetWithRetries(targetUrl: string, hasStaleCache: b
         if (contentType.includes("text/html") || csvText.trimStart().startsWith("<!DOCTYPE html") || csvText.trimStart().startsWith("<html")) {
           lastError = new Error("Upstream returned HTML instead of CSV");
         } else {
+          const fetchedAt = Date.now();
           const entry: SheetCacheEntry = {
             csvText,
-            records: splitCsvRecords(csvText),
-            fetchedAt: Date.now(),
+            recordOffsets: null,
+            fetchedAt,
+            etag: makeEtag(fetchedAt, csvText.length),
           };
           writeDiskCache(targetUrl, entry);
           return entry;
@@ -231,11 +286,12 @@ async function startServer() {
     res.json({ status: "ok" });
   });
 
-  // Google Sheets CORS Bypass Proxy with caching, disk fallback, deduplication, upstream pacing, and safe CSV pagination
+  // Google Sheets CORS Bypass Proxy with caching, disk fallback, deduplication, upstream pacing, ETag 304, and safe CSV pagination
   app.get("/api/sheets", async (req, res) => {
     const sheetName = req.query.sheetName as string;
     const customUrl = req.query.customUrl as string;
     const paged = req.query.paged === "1";
+    const forceRefresh = req.query.forceRefresh === "1";
     const page = Math.max(0, parseInt(String(req.query.page || "0"), 10) || 0);
 
     let targetUrl = "";
@@ -249,37 +305,91 @@ async function startServer() {
       return;
     }
 
-    const sendEntry = (entry: SheetCacheEntry, isStale = false) => {
+    const sendEntry = (entry: SheetCacheEntry, isStale = false, cacheStatus: "HIT" | "STALE" | "MISS" = isStale ? "STALE" : "HIT") => {
+      const etag = paged ? `W/"${entry.fetchedAt}-${entry.csvText.length}-p${page}"` : entry.etag;
+      const ifNoneMatch = req.headers["if-none-match"];
+      res.setHeader("ETag", etag);
+      res.setHeader("X-Cache-Status", cacheStatus);
+      res.setHeader("X-Sheet-Fetched-At", String(entry.fetchedAt));
+      res.setHeader(
+        "Cache-Control",
+        forceRefresh ? "no-store" : (isStale ? "no-cache" : "public, max-age=60, stale-while-revalidate=300")
+      );
+      res.setHeader("Access-Control-Expose-Headers", "X-Total-Pages, ETag, X-Sheet-Fetched-At, X-Cache-Status");
+
+      if (!forceRefresh && ifNoneMatch && ifNoneMatch === etag) {
+        res.status(304).end();
+        return;
+      }
+
       res.setHeader("Content-Type", "text/csv; charset=utf-8");
-      res.setHeader("Cache-Control", isStale ? "no-cache" : "private, max-age=60");
-      if (paged && entry.records.length > 0) {
-        const dataCount = Math.max(0, entry.records.length - 1);
-        const totalPages = Math.max(1, Math.ceil(dataCount / PAGE_SIZE));
-        res.setHeader("X-Total-Pages", String(totalPages));
-        res.setHeader("Access-Control-Expose-Headers", "X-Total-Pages");
-        if (page >= totalPages) {
-          res.send(entry.records[0]);
+      res.setHeader("Vary", "Accept-Encoding");
+      const acceptEncoding = String(req.headers["accept-encoding"] || "").toLowerCase();
+      const canGzip = acceptEncoding.includes("gzip");
+
+      if (paged) {
+        const offsets = getEntryRecordOffsets(entry);
+        const pageSlice = buildCsvPageFromOffsets(entry.csvText, offsets, page, PAGE_SIZE);
+        if (pageSlice) {
+          res.setHeader("X-Total-Pages", String(pageSlice.totalPages));
+          const pageCsv = pageSlice.body;
+          if (canGzip && pageCsv.length >= 16384) {
+            res.setHeader("Content-Encoding", "gzip");
+            res.send(zlib.gzipSync(Buffer.from(pageCsv, "utf8"), { level: 5 }));
+            return;
+          }
+          res.send(pageCsv);
           return;
         }
-        const startIdx = 1 + page * PAGE_SIZE;
-        const endIdx = startIdx + PAGE_SIZE;
-        const pageCsv = [entry.records[0], ...entry.records.slice(startIdx, endIdx)].join("\n");
-        res.send(pageCsv);
-      } else {
-        res.send(entry.csvText);
       }
+
+      if (canGzip && entry.csvText.length >= 16384) {
+        res.setHeader("Content-Encoding", "gzip");
+        res.send(getEntryGzip(entry));
+        return;
+      }
+      res.send(entry.csvText);
+    };
+
+    const getOrStartFetch = (hasStale: boolean) => {
+      let fetchPromise = inFlightSheetFetches.get(targetUrl);
+      if (!fetchPromise) {
+        fetchPromise = fetchUpstreamSheetWithRetries(targetUrl, hasStale)
+          .then((freshEntry) => {
+            sheetCache.set(targetUrl, freshEntry);
+            return freshEntry;
+          })
+          .finally(() => {
+            inFlightSheetFetches.delete(targetUrl);
+          });
+        inFlightSheetFetches.set(targetUrl, fetchPromise);
+      }
+      return fetchPromise;
     };
 
     const ttlMs = getCacheTtlForSheet(sheetName);
     const cached = sheetCache.get(targetUrl) || readDiskCache(targetUrl);
-    if (cached && Date.now() - cached.fetchedAt < ttlMs) {
-      sendEntry(cached);
+    const cacheAgeMs = cached ? Date.now() - cached.fetchedAt : Infinity;
+
+    if (!forceRefresh && cached && cacheAgeMs < ttlMs) {
+      sendEntry(cached, false, "HIT");
+      return;
+    }
+
+    // True Stale-While-Revalidate: serve cached data immediately within grace window & refresh in background
+    if (!forceRefresh && cached && cacheAgeMs < STALE_GRACE_MS) {
+      if (Date.now() >= rateLimitedUntil) {
+        getOrStartFetch(true).catch((err) => {
+          console.warn(`Background revalidation failed for ${sheetName || customUrl}:`, err?.message || err);
+        });
+      }
+      sendEntry(cached, true, "STALE");
       return;
     }
 
     if (Date.now() < rateLimitedUntil) {
       if (cached) {
-        sendEntry(cached, true);
+        sendEntry(cached, true, "STALE");
         return;
       }
       const retrySec = Math.max(1, Math.ceil((rateLimitedUntil - Date.now()) / 1000));
@@ -289,21 +399,12 @@ async function startServer() {
     }
 
     try {
-      let fetchPromise = inFlightSheetFetches.get(targetUrl);
-      if (!fetchPromise) {
-        fetchPromise = fetchUpstreamSheetWithRetries(targetUrl, Boolean(cached)).finally(() => {
-          inFlightSheetFetches.delete(targetUrl);
-        });
-        inFlightSheetFetches.set(targetUrl, fetchPromise);
-      }
-
-      const freshEntry = await fetchPromise;
-      sheetCache.set(targetUrl, freshEntry);
-      sendEntry(freshEntry);
+      const freshEntry = await getOrStartFetch(Boolean(cached));
+      sendEntry(freshEntry, false, "MISS");
     } catch (err: any) {
       if (cached) {
         console.warn(`Serving stale cached sheet data for ${sheetName || customUrl} (${err?.message || err})`);
-        sendEntry(cached, true);
+        sendEntry(cached, true, "STALE");
         return;
       }
       const status = err instanceof UpstreamHttpError && (err.status === 429 || err.status === 504) ? err.status : 500;

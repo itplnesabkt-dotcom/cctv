@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { Header } from './components/Header.tsx';
 import { SubHeader } from './components/SubHeader.tsx';
 import { WOUP3Card } from './components/WOUP3Card.tsx';
@@ -17,7 +17,6 @@ import { AdminPage } from './components/AdminPage.tsx';
 import { GoogleSheetsService } from './services/googleSheetsService.ts';
 import { DashboardData } from './types';
 import { motion, AnimatePresence } from 'motion/react';
-import { Loader2 } from 'lucide-react';
 
 const formatDateForQuery = (date: Date) => {
   const year = date.getFullYear();
@@ -26,10 +25,44 @@ const formatDateForQuery = (date: Date) => {
   return `${year}-${month}-${day}`;
 };
 
+const cleanUlpKey = (ulp: any) => {
+  const str = String(ulp || "").toUpperCase()
+    .replace(/^POSKO ULP\s+/i, "")
+    .replace(/^ULP\s+/i, "")
+    .replace(/^POSKO\s+/i, "")
+    .replace(/[^A-Z0-9]/g, "")
+    .trim();
+  if (str.includes("PADANG") && str.includes("PANJANG")) return "PADANGPANJANG";
+  if (str.includes("KOTO") && str.includes("TUO")) return "KOTOTUO";
+  return str;
+};
+
+const cleanOfficerNameKey = (name: any) => {
+  return String(name || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+};
+
+const checkCctvVal = (val: any) => {
+  const s = String(val || "").toUpperCase();
+  if (!s || s === "-" || s.includes("TIDAK")) return false;
+  return s.includes("CCTV") || s.includes("PAKAI") || s.includes("YA") || s.includes("VIDEO") || s.includes("FOTO") || s.includes("ADA");
+};
+
+const EMPTY_SUMMARY_PLACEHOLDER = {
+  totalWo: 0,
+  latestWoDate: '-',
+  totalCctv: 0,
+  latestCctvDate: '-',
+  totalPo: 0,
+  latestPoDate: '-',
+  totalAnomali: 0,
+  latestAnomaliDate: '-',
+};
+
 export default function App() {
   const [data, setData] = useState<DashboardData | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [selectedUlp, setSelectedUlp] = useState("");
   const [startDate, setStartDate] = useState(() => {
     const now = new Date();
@@ -43,8 +76,10 @@ export default function App() {
     const month = String(now.getMonth() + 1).padStart(2, '0');
     return `${year}-${month}`;
   });
+  const dataRef = useRef<DashboardData | null>(null);
+  dataRef.current = data;
 
-  const handleMonthChange = (monthStr: string) => {
+  const handleMonthChange = useCallback((monthStr: string) => {
     setSelectedMonth(monthStr);
     if (monthStr) {
       const [year, month] = monthStr.split('-');
@@ -59,7 +94,7 @@ export default function App() {
         setEndDate(lastDay);
       }
     }
-  };
+  }, []);
   
   // Clear filter when changing tabs since the filter source (ULP vs Posko) changes
   useEffect(() => {
@@ -70,118 +105,122 @@ export default function App() {
   }, [activeTab]);
 
   // Memoized filter logic
-  const filteredData = React.useMemo(() => {
+  const filteredData = useMemo(() => {
     if (!data) return null;
 
-    const cleanUlp = (ulp: any) => {
-      const str = String(ulp || "").toUpperCase()
-        .replace(/^POSKO ULP\s+/i, "")
-        .replace(/^ULP\s+/i, "")
-        .replace(/^POSKO\s+/i, "")
-        .replace(/[^A-Z0-9]/g, "")
-        .trim();
-      if (str.includes("PADANG") && str.includes("PANJANG")) return "PADANGPANJANG";
-      if (str.includes("KOTO") && str.includes("TUO")) return "KOTOTUO";
-      return str;
-    };
-
-    const targetUlpClean = selectedUlp ? cleanUlp(selectedUlp) : "";
+    const targetUlpClean = selectedUlp ? cleanUlpKey(selectedUlp) : "";
 
     // 1. Filter distinct rows
     const filteredDistinctWoRows = selectedUlp
-      ? data.distinctWoRows.filter(row => cleanUlp(row[data.woIndices.ulp]) === targetUlpClean)
+      ? data.distinctWoRows.filter(row => cleanUlpKey(row[data.woIndices.ulp]) === targetUlpClean)
       : data.distinctWoRows;
 
     const filteredDistinctPoRows = selectedUlp
-      ? data.distinctPoRows.filter(row => cleanUlp(row[data.poIndices.ulp]) === targetUlpClean)
+      ? data.distinctPoRows.filter(row => cleanUlpKey(row[data.poIndices.ulp]) === targetUlpClean)
       : data.distinctPoRows;
 
     // 2. Filter raw rows
     const filteredRawWoRows = selectedUlp
-      ? data.rawWoRows.filter(row => cleanUlp(row[data.woIndices.ulp]) === targetUlpClean)
+      ? data.rawWoRows.filter(row => cleanUlpKey(row[data.woIndices.ulp]) === targetUlpClean)
       : data.rawWoRows;
 
     const filteredRawPoRows = selectedUlp
-      ? data.rawPoRows.filter(row => cleanUlp(row[data.poIndices.ulp]) === targetUlpClean)
+      ? data.rawPoRows.filter(row => cleanUlpKey(row[data.poIndices.ulp]) === targetUlpClean)
       : data.rawPoRows;
 
     const filteredAllWoRows = selectedUlp
-      ? (data.allWoRows || data.rawWoRows).filter(row => cleanUlp(row[data.woIndices.ulp]) === targetUlpClean)
+      ? (data.allWoRows || data.rawWoRows).filter(row => cleanUlpKey(row[data.woIndices.ulp]) === targetUlpClean)
       : (data.allWoRows || data.rawWoRows);
 
     const filteredAllPoRows = selectedUlp
-      ? (data.allPoRows || data.rawPoRows).filter(row => cleanUlp(row[data.poIndices.ulp]) === targetUlpClean)
+      ? (data.allPoRows || data.rawPoRows).filter(row => cleanUlpKey(row[data.poIndices.ulp]) === targetUlpClean)
       : (data.allPoRows || data.rawPoRows);
 
     const filteredDistinctAllWoRows = selectedUlp
-      ? (data.distinctAllWoRows || data.distinctWoRows).filter(row => cleanUlp(row[data.woIndices.ulp]) === targetUlpClean)
+      ? (data.distinctAllWoRows || data.distinctWoRows).filter(row => cleanUlpKey(row[data.woIndices.ulp]) === targetUlpClean)
       : (data.distinctAllWoRows || data.distinctWoRows);
 
     const filteredDistinctAllPoRows = selectedUlp
-      ? (data.distinctAllPoRows || data.distinctPoRows).filter(row => cleanUlp(row[data.poIndices.ulp]) === targetUlpClean)
+      ? (data.distinctAllPoRows || data.distinctPoRows).filter(row => cleanUlpKey(row[data.poIndices.ulp]) === targetUlpClean)
       : (data.distinctAllPoRows || data.distinctPoRows);
 
     // 3. Filter CCTV Usage
     const filteredCctvUsage = selectedUlp
-      ? data.cctvUsage.filter(u => cleanUlp(u.ulp) === targetUlpClean)
+      ? data.cctvUsage.filter(u => cleanUlpKey(u.ulp) === targetUlpClean)
       : data.cctvUsage;
 
-    // 4. Recalculate overSla data
+    // 4. Recalculate overSla data in a single pass when ULP filter is active
     let filteredOverSla = data.overSla;
     if (selectedUlp) {
-      const rptValArray = filteredDistinctWoRows.map(row => parseFloat(String(row[data.woIndices.rpt]).replace(",", ".")) || 0);
-      const rctValArray = filteredDistinctWoRows.map(row => parseFloat(String(row[data.woIndices.rct]).replace(",", ".")) || 0);
-
-      const highestRpt = rptValArray.length > 0 ? rptValArray.reduce((max, v) => v > max ? v : max, 0) : 0;
-      const highestRct = rctValArray.length > 0 ? rctValArray.reduce((max, v) => v > max ? v : max, 0) : 0;
-
-      const countRptOver30 = rptValArray.filter(v => v >= 30).length;
-      const countRptOver45 = rptValArray.filter(v => v >= 45).length;
-
-      const avgRpt = rptValArray.length > 0 ? parseFloat((rptValArray.reduce((src, sum) => src + sum, 0) / rptValArray.length).toFixed(1)) : 0;
-      const avgRct = rctValArray.length > 0 ? parseFloat((rctValArray.reduce((src, sum) => src + sum, 0) / rctValArray.length).toFixed(1)) : 0;
-
-      const woOverSlaRptList: any[][] = filteredDistinctWoRows
-        .filter(row => (parseFloat(String(row[data.woIndices.rpt]).replace(",", ".")) || 0) >= 30)
-        .map(row => [
-          row[data.woIndices.noLaporan] || row[0] || "", // No Laporan
-          row[data.woIndices.tglLapor] || "", // Tanggal Lapor
-          row[data.woIndices.name] || "", // Nama Petugas
-          row[data.woIndices.rpt] || "", // RPT
-          row[data.woIndices.rct] || ""  // RCT
-        ]);
-
+      const len = filteredDistinctWoRows.length;
+      const rctVals = new Float64Array(len);
+      let highestRpt = 0;
+      let highestRct = 0;
+      let countRptOver30 = 0;
+      let countRptOver45 = 0;
+      let sumRpt = 0;
+      let sumRct = 0;
+      const woOverSlaRptList: any[][] = [];
       const shiftsCounts: { [shift: string]: number } = { "SHIFT 1": 0, "SHIFT 2": 0, "SHIFT 3": 0 };
-      filteredDistinctWoRows.forEach(row => {
+      const rptOvershootByOfficer: { [name: string]: number } = {};
+      const ulpOverSlaCount: { [ulp: string]: number } = {};
+
+      for (let i = 0; i < len; i++) {
+        const row = filteredDistinctWoRows[i];
+        const rpt = parseFloat(String(row[data.woIndices.rpt]).replace(",", ".")) || 0;
+        const rct = parseFloat(String(row[data.woIndices.rct]).replace(",", ".")) || 0;
+        rctVals[i] = rct;
+
+        if (rpt > highestRpt) highestRpt = rpt;
+        if (rct > highestRct) highestRct = rct;
+        sumRpt += rpt;
+        sumRct += rct;
+
+        if (rpt >= 30) {
+          countRptOver30++;
+          if (rpt >= 45) countRptOver45++;
+          const name = String(row[data.woIndices.name] || "").trim();
+          woOverSlaRptList.push([
+            row[data.woIndices.noLaporan] || row[0] || "",
+            row[data.woIndices.tglLapor] || "",
+            row[data.woIndices.name] || "",
+            row[data.woIndices.rpt] || "",
+            row[data.woIndices.rct] || ""
+          ]);
+          if (name) {
+            rptOvershootByOfficer[name] = (rptOvershootByOfficer[name] || 0) + 1;
+          }
+          const u = cleanUlpKey(row[data.woIndices.ulp]);
+          ulpOverSlaCount[u] = (ulpOverSlaCount[u] || 0) + 1;
+        }
+
         let shift = String(row[data.woIndices.shift] || "").trim().toUpperCase();
         if (shift === "PAGI") shift = "SHIFT 1";
-        if (shift === "SORE") shift = "SHIFT 2";
-        if (shift === "MALAM") shift = "SHIFT 3";
+        else if (shift === "SORE") shift = "SHIFT 2";
+        else if (shift === "MALAM") shift = "SHIFT 3";
         if (shift in shiftsCounts) {
           shiftsCounts[shift]++;
         }
-      });
+      }
+
+      const avgRpt = len > 0 ? parseFloat((sumRpt / len).toFixed(1)) : 0;
+      const avgRct = len > 0 ? parseFloat((sumRct / len).toFixed(1)) : 0;
 
       const shiftDistribution = Object.keys(shiftsCounts).map(name => ({
         name,
         value: shiftsCounts[name]
       }));
 
-      const rptOvershootByOfficer: { [name: string]: number } = {};
+      const rctSlaThreshold = highestRct >= 120 ? 120 : (highestRct >= 60 ? 60 : 30);
       const rctOvershootByOfficer: { [name: string]: number } = {};
-
-      const maxRctInDataSet = rctValArray.length > 0 ? Math.max(...rctValArray) : 0;
-      const rctSlaThreshold = maxRctInDataSet >= 120 ? 120 : (maxRctInDataSet >= 60 ? 60 : 30);
-
-      filteredDistinctWoRows.forEach(row => {
-        const name = String(row[data.woIndices.name] || "").trim();
-        if (!name) return;
-        const rpt = parseFloat(String(row[data.woIndices.rpt]).replace(",", ".")) || 0;
-        const rct = parseFloat(String(row[data.woIndices.rct]).replace(",", ".")) || 0;
-
-        if (rpt >= 30) rptOvershootByOfficer[name] = (rptOvershootByOfficer[name] || 0) + 1;
-        if (rct >= rctSlaThreshold) rctOvershootByOfficer[name] = (rctOvershootByOfficer[name] || 0) + 1;
-      });
+      for (let i = 0; i < len; i++) {
+        if (rctVals[i] >= rctSlaThreshold) {
+          const name = String(filteredDistinctWoRows[i][data.woIndices.name] || "").trim();
+          if (name) {
+            rctOvershootByOfficer[name] = (rctOvershootByOfficer[name] || 0) + 1;
+          }
+        }
+      }
 
       const officerOverSlaRpt = Object.keys(rptOvershootByOfficer).map(name => ({
         name,
@@ -193,22 +232,13 @@ export default function App() {
         count: rctOvershootByOfficer[name]
       })).sort((a,b) => b.count - a.count).slice(0, 5);
 
-      const ulpOverSlaCount: { [ulp: string]: number } = {};
-      filteredDistinctWoRows.forEach(row => {
-        const u = cleanUlp(row[data.woIndices.ulp]);
-        const rpt = parseFloat(String(row[data.woIndices.rpt]).replace(",", ".")) || 0;
-        if (rpt >= 30) {
-          ulpOverSlaCount[u] = (ulpOverSlaCount[u] || 0) + 1;
-        }
-      });
-
       const overSlaUlpDistribution = Object.keys(ulpOverSlaCount).map(name => ({
         name,
         value: ulpOverSlaCount[name]
       }));
 
       filteredOverSla = {
-        totalGangguan: filteredDistinctWoRows.length,
+        totalGangguan: len,
         highestRpt,
         highestRct,
         countRptOver30,
@@ -222,20 +252,14 @@ export default function App() {
         ulpDistribution: overSlaUlpDistribution
       };
     }
-    
-    const checkCctvStatus = (val: any) => {
-      const s = String(val || "").toUpperCase();
-      if (!s || s === "-" || s.includes("TIDAK")) return false;
-      return s.includes("CCTV") || s.includes("PAKAI") || s.includes("YA") || s.includes("VIDEO") || s.includes("FOTO") || s.includes("ADA");
-    };
 
     const filteredSummary = selectedUlp
       ? {
           ...data.summary,
           distinctTotalWo: filteredDistinctAllWoRows.length,
-          distinctTotalWoCctv: filteredDistinctAllWoRows.filter(r => checkCctvStatus(r[data.woIndices.cctv])).length,
+          distinctTotalWoCctv: filteredDistinctAllWoRows.filter(r => checkCctvVal(r[data.woIndices.cctv])).length,
           distinctTotalPo: filteredDistinctAllPoRows.length,
-          distinctTotalPoCctv: filteredDistinctAllPoRows.filter(r => checkCctvStatus(r[data.poIndices.cctv])).length
+          distinctTotalPoCctv: filteredDistinctAllPoRows.filter(r => checkCctvVal(r[data.poIndices.cctv])).length
         }
       : data.summary;
 
@@ -252,24 +276,24 @@ export default function App() {
       cctvUsage: filteredCctvUsage,
       overSla: filteredOverSla,
       ulpPerformance: (selectedUlp 
-        ? data.ulpPerformance.filter(u => cleanUlp(u.ulp) === targetUlpClean)
-        : data.ulpPerformance
+        ? data.ulpPerformance.filter(u => cleanUlpKey(u.ulp) === targetUlpClean)
+        : [...data.ulpPerformance]
       ).sort((a, b) => {
         const avgA = (parseFloat(a.persenWo) || 0) + (parseFloat(a.persenPo) || 0);
         const avgB = (parseFloat(b.persenWo) || 0) + (parseFloat(b.persenPo) || 0);
         return avgB - avgA;
       }),
       officerPerformance: (selectedUlp
-        ? data.officerPerformance.filter(o => cleanUlp(o.ulp) === targetUlpClean)
-        : data.officerPerformance
+        ? data.officerPerformance.filter(o => cleanUlpKey(o.ulp) === targetUlpClean)
+        : [...data.officerPerformance]
       ).sort((a, b) => {
         const avgA = (parseFloat(a.persenWo) || 0) + (parseFloat(a.persenPo) || 0);
         const avgB = (parseFloat(b.persenWo) || 0) + (parseFloat(b.persenPo) || 0);
         return avgB - avgA;
       }),
       reguPerformance: (selectedUlp
-        ? (data.reguPerformance || []).filter(r => cleanUlp(r.ulp) === targetUlpClean)
-        : (data.reguPerformance || [])
+        ? (data.reguPerformance || []).filter(r => cleanUlpKey(r.ulp) === targetUlpClean)
+        : [...(data.reguPerformance || [])]
       ).sort((a, b) => {
         const avgA = (parseFloat(a.persenWo) || 0) + (parseFloat(a.persenPo) || 0);
         const avgB = (parseFloat(b.persenWo) || 0) + (parseFloat(b.persenPo) || 0);
@@ -279,13 +303,13 @@ export default function App() {
       rating: {
         ...data.rating,
         officerRatings: selectedUlp
-          ? data.rating.officerRatings.filter(o => cleanUlp(o.ulp) === targetUlpClean)
+          ? data.rating.officerRatings.filter(o => cleanUlpKey(o.ulp) === targetUlpClean)
           : data.rating.officerRatings,
         ulpRatings: selectedUlp
-          ? data.rating.ulpRatings.filter(u => cleanUlp(u.namaUlp) === targetUlpClean)
+          ? data.rating.ulpRatings.filter(u => cleanUlpKey(u.namaUlp) === targetUlpClean)
           : data.rating.ulpRatings,
         kpRatings: selectedUlp
-          ? data.rating.kpRatings.filter(k => cleanUlp(k.ulp) === targetUlpClean)
+          ? data.rating.kpRatings.filter(k => cleanUlpKey(k.ulp) === targetUlpClean)
           : data.rating.kpRatings
       }
     };
@@ -297,61 +321,45 @@ export default function App() {
   const [modalHeaders, setModalHeaders] = useState<string[]>([]);
   const [modalRows, setModalRows] = useState<any[][]>([]);
 
-  // Filter logic options
-  const filterList = React.useMemo(() => {
+  // Memoized Filter list
+  const filterList = useMemo(() => {
     if (!data) return [];
-    // Both CCTV and OVER_SLA now use UNIT (ULP) filter as requested
     return data.allUlps || [];
   }, [data]);
 
-  const handleDetailClick = (type: 'WO' | 'PO', identifier: string, isUlp: boolean, isCctv: boolean, isRegu = false) => {
-    if (!data) return;
+  // Memoized officer -> ULP & Regu maps (built once per dataset, not per click)
+  const { officerToCleanUlpMap, officerToReguMap } = useMemo(() => {
+    const ulpMap = new Map<string, string>();
+    const reguMap = new Map<string, string>();
+    if (data?.officerPerformance) {
+      data.officerPerformance.forEach(op => {
+        const k = cleanOfficerNameKey(op.name);
+        ulpMap.set(k, cleanUlpKey(op.ulp));
+        reguMap.set(k, String(op.regu || "-").trim().toUpperCase());
+      });
+    }
+    return { officerToCleanUlpMap: ulpMap, officerToReguMap: reguMap };
+  }, [data?.officerPerformance]);
 
-    const headers = type === 'WO' ? data.woHeaders : data.poHeaders;
+  const handleDetailClick = useCallback((type: 'WO' | 'PO', identifier: string, isUlp: boolean, isCctv: boolean, isRegu = false) => {
+    const baseData = dataRef.current;
+    if (!baseData) return;
+
+    const headers = type === 'WO' ? baseData.woHeaders : baseData.poHeaders;
     const isUp3Card = identifier === "UP3" || identifier === "ALL";
-    const activeData = filteredData || data;
+    const activeData = filteredData || baseData;
     const rawRows = type === 'WO' 
       ? ((isUp3Card || isUlp) ? (activeData.distinctAllWoRows || activeData.distinctWoRows) : (activeData.allWoRows || activeData.rawWoRows)) 
       : ((isUp3Card || isUlp) ? (activeData.distinctAllPoRows || activeData.distinctPoRows) : (activeData.allPoRows || activeData.rawPoRows));
-    const indices = type === 'WO' ? data.woIndices : data.poIndices;
-
-    const cleanName = (name: any) => {
-      return String(name || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
-    };
-
-    const cleanUlp = (ulp: any) => {
-      const str = String(ulp || "").toUpperCase()
-        .replace(/^POSKO ULP\s+/i, "")
-        .replace(/^ULP\s+/i, "")
-        .replace(/^POSKO\s+/i, "")
-        .replace(/[^A-Z0-9]/g, "")
-        .trim();
-      if (str.includes("PADANG") && str.includes("PANJANG")) return "PADANGPANJANG";
-      if (str.includes("KOTO") && str.includes("TUO")) return "KOTOTUO";
-      return str;
-    };
-
-    const checkCctvVal = (val: any) => {
-      const s = String(val || "").toUpperCase();
-      if (!s || s === "-" || s.includes("TIDAK")) return false;
-      return s.includes("CCTV") || s.includes("PAKAI") || s.includes("YA") || s.includes("VIDEO") || s.includes("FOTO") || s.includes("ADA");
-    };
-
-    // Build officer to ULP and Regu maps using standardized clean names
-    const officerToCleanUlpMap = new Map<string, string>();
-    const officerToReguMap = new Map<string, string>();
-    data.officerPerformance.forEach(op => {
-      officerToCleanUlpMap.set(cleanName(op.name), cleanUlp(op.ulp));
-      officerToReguMap.set(cleanName(op.name), String(op.regu || "-").trim().toUpperCase());
-    });
+    const indices = type === 'WO' ? baseData.woIndices : baseData.poIndices;
 
     let filteredRows = rawRows;
 
     if (isRegu) {
       const targetRegu = String(identifier || "").trim().toUpperCase();
       const targetReguCompact = targetRegu.replace(/[^A-Z0-9]/g, "");
-      const idIdx = type === 'WO' ? (data.woIndices.noLaporan ?? 13) : (data.poIndices.noTugas ?? 4);
-      const reguFallbackIdx = type === 'WO' ? (data.woIndices.regu ?? 9) : (data.poIndices.regu ?? 8);
+      const idIdx = type === 'WO' ? (baseData.woIndices.noLaporan ?? 13) : (baseData.poIndices.noTugas ?? 4);
+      const reguFallbackIdx = type === 'WO' ? (baseData.woIndices.regu ?? 9) : (baseData.poIndices.regu ?? 8);
 
       const matchingRaw = rawRows.filter(row => {
         let rowRegu = "";
@@ -362,14 +370,13 @@ export default function App() {
           }
         }
         if (!rowRegu) {
-          const officerKey = indices.name !== -1 && indices.name < row.length ? cleanName(row[indices.name]) : "";
+          const officerKey = indices.name !== -1 && indices.name < row.length ? cleanOfficerNameKey(row[indices.name]) : "";
           rowRegu = (officerKey && officerToReguMap.get(officerKey)) || "";
         }
         if (!rowRegu || rowRegu === "-") return false;
         return rowRegu === targetRegu || rowRegu.replace(/[^A-Z0-9]/g, "") === targetReguCompact;
       });
 
-      // Deduplicate by No Laporan / No Tugas so row count matches REKAPITULASI KINERJA PER REGU
       const jobMap = new Map<string, any[]>();
       matchingRaw.forEach((row, idx) => {
         const jobId = String(row[idIdx] || "").trim();
@@ -393,7 +400,6 @@ export default function App() {
       filteredRows = distinctReguRows;
       setModalTitle(`DETAIL DATA ${type}${isCctv ? ' (CCTV)' : ''} - REGU: ${identifier}`);
     } else {
-      // 1. Filter by CCTV if requested
       if (isCctv) {
         filteredRows = filteredRows.filter(row => {
           if (indices.cctv === -1 || indices.cctv >= row.length) return false;
@@ -401,28 +407,26 @@ export default function App() {
         });
       }
 
-      // 2. Filter by ULP or Officer
       if (identifier === "UP3" || identifier === "ALL") {
         setModalTitle(`DETAIL DATA ${type}${isCctv ? ' (CCTV)' : ''} - UP3 BUKITTINGGI`);
       } else if (isUlp) {
-        const targetUlpClean = cleanUlp(identifier);
+        const targetUlpClean = cleanUlpKey(identifier);
         filteredRows = filteredRows.filter(row => {
           let rowUlp = "";
           if (indices.ulp !== -1 && indices.ulp < row.length && row[indices.ulp]) {
-            rowUlp = cleanUlp(row[indices.ulp]);
+            rowUlp = cleanUlpKey(row[indices.ulp]);
           } else if (indices.name !== -1 && indices.name < row.length && row[indices.name]) {
-            // Fallback to officer mapping
-            const rowNameClean = cleanName(row[indices.name]);
+            const rowNameClean = cleanOfficerNameKey(row[indices.name]);
             rowUlp = officerToCleanUlpMap.get(rowNameClean) || "";
           }
           return rowUlp === targetUlpClean;
         });
         setModalTitle(`DETAIL DATA ${type}${isCctv ? ' (CCTV)' : ''} - ULP: ${identifier}`);
       } else {
-        const targetNameClean = cleanName(identifier);
+        const targetNameClean = cleanOfficerNameKey(identifier);
         filteredRows = filteredRows.filter(row => {
           if (indices.name === -1 || indices.name >= row.length) return false;
-          const rowNameClean = cleanName(row[indices.name]);
+          const rowNameClean = cleanOfficerNameKey(row[indices.name]);
           return rowNameClean === targetNameClean;
         });
         setModalTitle(`DETAIL DATA ${type}${isCctv ? ' (CCTV)' : ''} - PETUGAS: ${identifier}`);
@@ -432,14 +436,15 @@ export default function App() {
     setModalHeaders(headers);
     setModalRows(filteredRows);
     setModalOpen(true);
-  };
+  }, [filteredData, officerToCleanUlpMap, officerToReguMap]);
 
-  const handleOverSLADetailClick = (criteria: string, value?: string) => {
-    if (!data) return;
+  const handleOverSLADetailClick = useCallback((criteria: string, value?: string) => {
+    const baseData = dataRef.current;
+    if (!baseData) return;
 
-    const headers = data.woHeaders;
-    const rawRows = data.rawWoRows;
-    const indices = data.woIndices;
+    const headers = baseData.woHeaders;
+    const rawRows = baseData.rawWoRows;
+    const indices = baseData.woIndices;
 
     let filteredRows = rawRows;
     let title = "DETAIL DATA OVER SLA";
@@ -470,7 +475,7 @@ export default function App() {
         filteredRows = rawRows.filter(row => getRptValue(row) >= 45);
         title = "DETAIL WO RPT > 45 MENIT";
         break;
-      case 'HIGHEST_RPT':
+      case 'HIGHEST_RPT': {
         const maxRpt = rawRows.reduce((max, row) => {
           const v = getRptValue(row);
           return v > max ? v : max;
@@ -478,7 +483,8 @@ export default function App() {
         filteredRows = rawRows.filter(row => getRptValue(row) === maxRpt);
         title = "DETAIL DURASI RPT TERTINGGI";
         break;
-      case 'HIGHEST_RCT':
+      }
+      case 'HIGHEST_RCT': {
         const maxRct = rawRows.reduce((max, row) => {
           const v = getRctValue(row);
           return v > max ? v : max;
@@ -486,6 +492,7 @@ export default function App() {
         filteredRows = rawRows.filter(row => getRctValue(row) === maxRct);
         title = "DETAIL DURASI RCT TERTINGGI";
         break;
+      }
       case 'AVG_RPT':
         filteredRows = rawRows.filter(row => getRptValue(row) >= 0);
         title = "DETAIL DATA RATA-RATA RPT";
@@ -512,37 +519,74 @@ export default function App() {
     setModalHeaders(headers);
     setModalRows(filteredRows);
     setModalOpen(true);
-  };
+  }, []);
+
+  const loadData = useCallback(async (showLoading = false, forceRefresh = false) => {
+    let activeSnapshot: DashboardData | null = dataRef.current;
+
+    // 1. Instant in-memory date re-compile when sheets are already cached
+    if (!forceRefresh) {
+      const memCached = GoogleSheetsService.getCachedDataSync(startDate, endDate, "");
+      if (memCached) {
+        activeSnapshot = memCached;
+        setData(memCached);
+        setError(null);
+      } else if (!activeSnapshot) {
+        // 2. Hydrate from browser IndexedDB for near-instant repeat visits
+        const hadIdb = await GoogleSheetsService.hydrateFromIndexedDb();
+        if (hadIdb) {
+          const idbCached = GoogleSheetsService.getCachedDataSync(startDate, endDate, "");
+          if (idbCached) {
+            activeSnapshot = idbCached;
+            setData(idbCached);
+            setError(null);
+          }
+        }
+      }
+    }
+
+    if (showLoading || forceRefresh || !activeSnapshot) {
+      setIsRefreshing(true);
+    }
+
+    try {
+      const result = await GoogleSheetsService.fetchData(startDate, endDate, "", { forceRefresh });
+      const latestSyncErr = GoogleSheetsService.getLastSyncError();
+      setSyncError(latestSyncErr);
+      setData(result);
+      setError(null);
+    } catch (err: any) {
+      console.error("Failed to fetch data:", err?.stack || err);
+      const errMsg = err?.message || "Gagal menghubungkan ke Google Sheets.";
+      if (activeSnapshot) {
+        // Keep last successfully loaded data and only flag sync failure
+        setSyncError(errMsg);
+      } else {
+        setError("Gagal menghubungkan ke Google Sheets.");
+      }
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [startDate, endDate]);
 
   useEffect(() => {
-    const loadData = async (showLoading = false) => {
-      // If we already have data and are just changing ULP, we don't need a full-page loader
-      // the new caching logic in GoogleSheetsService handles this instantly
-      const needsFullLoader = !data || (showLoading && !isRefreshing);
-      
-      if (needsFullLoader) setIsRefreshing(true);
-      
-      try {
-        const result = await GoogleSheetsService.fetchData(startDate, endDate, selectedUlp);
-        const hasData = result.officerPerformance.length > 0 || result.summary.dataAktif > 0;
-        if (!hasData) {
-          setError("Tidak ada data yang ditemukan untuk rentang tanggal ini.");
-        } else {
-          setError(null);
-        }
-        setData(result);
-      } catch (err: any) {
-        console.error("Failed to fetch data with stack trace:", err?.stack || err);
-        setError("Gagal menghubungkan ke Google Sheets.");
-      } finally {
-        setIsRefreshing(false);
-      }
-    };
-
-    loadData(!data);
-    const interval = setInterval(() => loadData(false), 300000);
+    loadData(!dataRef.current, false);
+    const interval = setInterval(() => loadData(false, false), 300000);
     return () => clearInterval(interval);
-  }, [startDate, endDate, selectedUlp]);
+  }, [loadData]);
+
+  const handleForceSync = useCallback(() => {
+    loadData(true, true);
+  }, [loadData]);
+
+  // Stable card/table detail callbacks so React.memo prevents re-renders on unrelated state changes
+  const handleWoUp3Click = useCallback((isCctv: boolean) => handleDetailClick('WO', 'UP3', true, isCctv), [handleDetailClick]);
+  const handlePoUp3Click = useCallback((isCctv: boolean) => handleDetailClick('PO', 'UP3', true, isCctv), [handleDetailClick]);
+  const handleWoUlpCardClick = useCallback((ulp: string, isCctv: boolean) => handleDetailClick('WO', ulp, true, isCctv), [handleDetailClick]);
+  const handlePoUlpCardClick = useCallback((ulp: string, isCctv: boolean) => handleDetailClick('PO', ulp, true, isCctv), [handleDetailClick]);
+  const handleOfficerClick = useCallback((type: 'WO' | 'PO', name: string, isCctv: boolean) => handleDetailClick(type, name, false, isCctv), [handleDetailClick]);
+  const handleUlpTableClick = useCallback((type: 'WO' | 'PO', ulp: string, isCctv: boolean) => handleDetailClick(type, ulp, true, isCctv), [handleDetailClick]);
+  const handleReguTableClick = useCallback((type: 'WO' | 'PO', regu: string, isCctv: boolean) => handleDetailClick(type, regu, false, isCctv, true), [handleDetailClick]);
 
   if (error && !data) {
     return (
@@ -569,17 +613,6 @@ export default function App() {
     );
   }
 
-  if (!data) {
-    return (
-      <div className="h-screen w-screen flex flex-col items-center justify-center bg-[#0a1128] text-white">
-        <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="flex flex-col items-center gap-4">
-          <Loader2 className="w-12 h-12 text-brand-primary animate-spin" />
-          <h2 className="text-xl font-black tracking-widest uppercase">MEMUAT DATA...</h2>
-        </motion.div>
-      </div>
-    );
-  }
-
   return (
     <div className="min-h-screen flex flex-col relative overflow-hidden">
       {isRefreshing && (
@@ -598,8 +631,8 @@ export default function App() {
         onTabChange={setActiveTab}
       />
       <SubHeader 
-        lastSync={data.summary.lastSync} 
-        summary={data.summary} 
+        lastSync={data?.summary.lastSync || "MEMUAT..."} 
+        summary={data?.summary || EMPTY_SUMMARY_PLACEHOLDER} 
         selectedUlp={selectedUlp}
         onUlpChange={setSelectedUlp}
         ulpList={filterList}
@@ -610,83 +643,103 @@ export default function App() {
         activeTab={activeTab}
         selectedMonth={selectedMonth}
         onMonthChange={handleMonthChange}
+        onForceSync={handleForceSync}
+        isRefreshing={isRefreshing}
+        syncError={syncError}
       />
       
       <main className="flex-1 p-6 flex flex-col gap-6 overflow-x-hidden">
-        <AnimatePresence mode="wait">
-          <motion.div
-            key={activeTab}
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -10 }}
-            transition={{ duration: 0.3 }}
-            className={isRefreshing ? "opacity-50 pointer-events-none transition-opacity" : "transition-opacity"}
-          >
-            {activeTab === 'CCTV' ? (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 min-h-[600px]">
-                {/* Left Column - WO UP3 & ULP Cards */}
-                <div className="lg:col-span-3 flex flex-col">
-                  <WOUP3Card 
-                    totalWo={filteredData?.summary.distinctTotalWo || 0} 
-                    totalWoCctv={filteredData?.summary.distinctTotalWoCctv || 0} 
-                    onDetailClick={(isCctv) => handleDetailClick('WO', 'UP3', true, isCctv)}
-                  />
-                  <ULPStatsCard 
-                    ulpData={filteredData?.ulpPerformance || []} 
-                    onDetailClick={(ulp, isCctv) => handleDetailClick('WO', ulp, true, isCctv)}
-                  />
-                </div>
+        {!data ? (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 min-h-[600px] animate-pulse">
+            <div className="lg:col-span-3 flex flex-col gap-6">
+              <div className="h-44 rounded-2xl bg-white border border-gray-200 p-4 shadow-sm" />
+              <div className="flex-1 min-h-[380px] rounded-2xl bg-white border border-gray-200 p-4 shadow-sm" />
+            </div>
+            <div className="lg:col-span-6 flex flex-col gap-6">
+              <div className="h-[520px] rounded-2xl bg-white border border-gray-200 p-4 shadow-sm" />
+              <div className="h-72 rounded-2xl bg-white border border-gray-200 p-4 shadow-sm" />
+            </div>
+            <div className="lg:col-span-3 flex flex-col gap-6">
+              <div className="h-44 rounded-2xl bg-white border border-gray-200 p-4 shadow-sm" />
+              <div className="flex-1 min-h-[380px] rounded-2xl bg-white border border-gray-200 p-4 shadow-sm" />
+            </div>
+          </div>
+        ) : (
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={activeTab}
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.3 }}
+              className="transition-opacity"
+            >
+              {activeTab === 'CCTV' ? (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 min-h-[600px]">
+                  {/* Left Column - WO UP3 & ULP Cards */}
+                  <div className="lg:col-span-3 flex flex-col">
+                    <WOUP3Card 
+                      totalWo={filteredData?.summary.distinctTotalWo || 0} 
+                      totalWoCctv={filteredData?.summary.distinctTotalWoCctv || 0} 
+                      onDetailClick={handleWoUp3Click}
+                    />
+                    <ULPStatsCard 
+                      ulpData={filteredData?.ulpPerformance || []} 
+                      onDetailClick={handleWoUlpCardClick}
+                    />
+                  </div>
 
-                {/* Center Column - Performance Tables */}
-                <div className="lg:col-span-6 flex flex-col gap-6">
-                  <PerformanceTable 
-                    data={filteredData?.officerPerformance || []} 
-                    onDetailClick={(type, name, isCctv) => handleDetailClick(type, name, false, isCctv)}
-                  />
-                  <ULPPerformanceTable 
-                    data={filteredData?.ulpPerformance || []} 
-                    onDetailClick={(type, ulp, isCctv) => handleDetailClick(type, ulp, true, isCctv)}
-                  />
-                  <ReguPerformanceTable 
-                    data={filteredData?.reguPerformance || []} 
-                    onDetailClick={(type, regu, isCctv) => handleDetailClick(type, regu, false, isCctv, true)}
-                  />
-                </div>
+                  {/* Center Column - Performance Tables */}
+                  <div className="lg:col-span-6 flex flex-col gap-6">
+                    <PerformanceTable 
+                      data={filteredData?.officerPerformance || []} 
+                      onDetailClick={handleOfficerClick}
+                    />
+                    <ULPPerformanceTable 
+                      data={filteredData?.ulpPerformance || []} 
+                      onDetailClick={handleUlpTableClick}
+                    />
+                    <ReguPerformanceTable 
+                      data={filteredData?.reguPerformance || []} 
+                      onDetailClick={handleReguTableClick}
+                    />
+                  </div>
 
-                {/* Right Column - PO UP3 & ULP Cards */}
-                <div className="lg:col-span-3 flex flex-col">
-                  <POUP3Card 
-                    totalPo={filteredData?.summary.distinctTotalPo || 0} 
-                    totalPoCctv={filteredData?.summary.distinctTotalPoCctv || 0} 
-                    onDetailClick={(isCctv) => handleDetailClick('PO', 'UP3', true, isCctv)}
-                  />
-                  <ULPPOStatsCard 
-                    ulpData={filteredData?.ulpPerformance || []} 
-                    onDetailClick={(ulp, isCctv) => handleDetailClick('PO', ulp, true, isCctv)}
-                  />
+                  {/* Right Column - PO UP3 & ULP Cards */}
+                  <div className="lg:col-span-3 flex flex-col">
+                    <POUP3Card 
+                      totalPo={filteredData?.summary.distinctTotalPo || 0} 
+                      totalPoCctv={filteredData?.summary.distinctTotalPoCctv || 0} 
+                      onDetailClick={handlePoUp3Click}
+                    />
+                    <ULPPOStatsCard 
+                      ulpData={filteredData?.ulpPerformance || []} 
+                      onDetailClick={handlePoUlpCardClick}
+                    />
+                  </div>
                 </div>
-              </div>
-            ) : activeTab === 'ANOMALI' ? (
-              <AnomaliPage data={filteredData?.anomali || data.anomali} />
-            ) : activeTab === 'OVER_SLA' ? (
-              <OverSLAPage 
-                data={filteredData?.overSla || data.overSla} 
-                onDetailClick={handleOverSLADetailClick}
-              />
-            ) : activeTab === 'RATING' ? (
-              <RatingPage data={filteredData || data} />
-            ) : activeTab === 'YANTEK_OPTIMITATION' ? (
-              <YantekOptimitationPage 
-                data={filteredData || data} 
-                onDetailClick={handleDetailClick}
-                selectedMonth={selectedMonth}
-                globalSelectedUlp={selectedUlp}
-              />
-            ) : (
-              <AdminPage anomaliList={data.anomali.anomaliList} vccData={data.vccData} />
-            )}
-          </motion.div>
-        </AnimatePresence>
+              ) : activeTab === 'ANOMALI' ? (
+                <AnomaliPage data={filteredData?.anomali || data.anomali} />
+              ) : activeTab === 'OVER_SLA' ? (
+                <OverSLAPage 
+                  data={filteredData?.overSla || data.overSla} 
+                  onDetailClick={handleOverSLADetailClick}
+                />
+              ) : activeTab === 'RATING' ? (
+                <RatingPage data={filteredData || data} />
+              ) : activeTab === 'YANTEK_OPTIMITATION' ? (
+                <YantekOptimitationPage 
+                  data={filteredData || data} 
+                  onDetailClick={handleDetailClick}
+                  selectedMonth={selectedMonth}
+                  globalSelectedUlp={selectedUlp}
+                />
+              ) : (
+                <AdminPage anomaliList={data.anomali.anomaliList} vccData={data.vccData} />
+              )}
+            </motion.div>
+          </AnimatePresence>
+        )}
       </main>
 
       <DetailModal 

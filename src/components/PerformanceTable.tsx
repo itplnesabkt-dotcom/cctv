@@ -7,7 +7,7 @@ interface PerformanceTableProps {
   onDetailClick: (type: 'WO' | 'PO', name: string, isCctv: boolean) => void;
 }
 
-export const PerformanceTable: React.FC<PerformanceTableProps> = ({ data, onDetailClick }) => {
+export const PerformanceTable: React.FC<PerformanceTableProps> = React.memo(({ data, onDetailClick }) => {
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 15;
 
@@ -129,4 +129,4 @@ export const PerformanceTable: React.FC<PerformanceTableProps> = ({ data, onDeta
       </div>
     </div>
   );
-};
+});

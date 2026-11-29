@@ -7,7 +7,7 @@ interface ULPPerformanceTableProps {
   onDetailClick: (type: 'WO' | 'PO', ulpName: string, isCctv: boolean) => void;
 }
 
-export const ULPPerformanceTable: React.FC<ULPPerformanceTableProps> = ({ data, onDetailClick }) => {
+export const ULPPerformanceTable: React.FC<ULPPerformanceTableProps> = React.memo(({ data, onDetailClick }) => {
   return (
     <div className="dashboard-card flex flex-col">
       <div className="bg-indigo-500 p-4 flex items-center justify-between shrink-0">
@@ -81,4 +81,4 @@ export const ULPPerformanceTable: React.FC<ULPPerformanceTableProps> = ({ data, 
       </div>
     </div>
   );
-};
+});

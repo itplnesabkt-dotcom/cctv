@@ -6,7 +6,7 @@ interface HeaderProps {
   onTabChange: (tab: 'CCTV' | 'ANOMALI' | 'OVER_SLA' | 'RATING' | 'YANTEK_OPTIMITATION' | 'ADMIN') => void;
 }
 
-export const Header: React.FC<HeaderProps> = ({ activeTab, onTabChange }) => {
+export const Header: React.FC<HeaderProps> = React.memo(({ activeTab, onTabChange }) => {
   return (
     <header className="bg-[#0a1128] text-white min-h-[4rem] py-2 md:py-0 md:h-16 flex flex-col md:flex-row items-center justify-between px-3 md:px-6 sticky top-0 z-50 gap-3 md:gap-4 shadow-md border-b border-white/5">
       <div className="flex items-center gap-3 self-start md:self-auto">
@@ -75,7 +75,7 @@ export const Header: React.FC<HeaderProps> = ({ activeTab, onTabChange }) => {
       </div>
     </header>
   );
-};
+});
 
 const NavItem: React.FC<{ icon: React.ReactNode; label: string; active?: boolean; onClick?: () => void }> = ({ icon, label, active, onClick }) => (
   <button 

@@ -7,7 +7,7 @@ interface ReguPerformanceTableProps {
   onDetailClick: (type: 'WO' | 'PO', reguName: string, isCctv: boolean) => void;
 }
 
-export const ReguPerformanceTable: React.FC<ReguPerformanceTableProps> = ({ data, onDetailClick }) => {
+export const ReguPerformanceTable: React.FC<ReguPerformanceTableProps> = React.memo(({ data, onDetailClick }) => {
   return (
     <div className="dashboard-card flex flex-col">
       <div className="bg-indigo-500 p-4 flex items-center justify-between shrink-0">
@@ -81,4 +81,4 @@ export const ReguPerformanceTable: React.FC<ReguPerformanceTableProps> = ({ data
       </div>
     </div>
   );
-};
+});

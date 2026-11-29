@@ -8,7 +8,7 @@ interface ULPPOStatsCardProps {
   onDetailClick?: (ulp: string, isCctv: boolean) => void;
 }
 
-export const ULPPOStatsCard: React.FC<ULPPOStatsCardProps> = ({ ulpData, onDetailClick }) => {
+export const ULPPOStatsCard: React.FC<ULPPOStatsCardProps> = React.memo(({ ulpData, onDetailClick }) => {
   // Define the specific order requested
   const requestedOrder = [
     "BUKITTINGGI",
@@ -88,4 +88,4 @@ export const ULPPOStatsCard: React.FC<ULPPOStatsCardProps> = ({ ulpData, onDetai
       </div>
     </div>
   );
-};
+});

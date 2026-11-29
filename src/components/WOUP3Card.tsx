@@ -8,7 +8,7 @@ interface WOUP3CardProps {
   onDetailClick?: (isCctv: boolean) => void;
 }
 
-export const WOUP3Card: React.FC<WOUP3CardProps> = ({ totalWo, totalWoCctv, onDetailClick }) => {
+export const WOUP3Card: React.FC<WOUP3CardProps> = React.memo(({ totalWo, totalWoCctv, onDetailClick }) => {
   const percent = totalWo === 0 ? 100 : Math.round((totalWoCctv / totalWo) * 100);
 
   return (
@@ -82,4 +82,4 @@ export const WOUP3Card: React.FC<WOUP3CardProps> = ({ totalWo, totalWoCctv, onDe
       </div>
     </div>
   );
-};
+});

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, FileText, Download } from 'lucide-react';
 import * as XLSX from 'xlsx';
@@ -11,46 +11,33 @@ interface DetailModalProps {
   rows: any[][];
 }
 
+const ROWS_PER_PAGE = 50;
+
 export function DetailModal({ isOpen, onClose, title, headers, rows }: DetailModalProps) {
-  if (!isOpen) return null;
+  const [currentPage, setCurrentPage] = useState(1);
 
-  const handleExportExcel = () => {
-    // Generate formatted rows based on display values in UI
-    const formattedRows = rows.map(row => 
-      row.map((cell, j) => formatCellValue(cell, headers[j]))
-    );
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [rows, isOpen, title]);
 
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...formattedRows]);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Data Detail");
+  const dateColFlags = useMemo(() => {
+    return headers.map((header) => {
+      const h = String(header || '').toUpperCase();
+      return h.includes('TGL') || h.includes('TANGGAL') || h.includes('DATE') || h.includes('TIME') || h.includes('CHECK IN') || h.includes('JAM');
+    });
+  }, [headers]);
 
-    // Save file as .xlsx
-    XLSX.writeFile(wb, `${title.replace(/\s+/g, '_')}_${new Date().getTime()}.xlsx`);
-  };
-
-  const isDateColumn = (header: string) => {
-    const h = header.toUpperCase();
-    return h.includes('TGL') || h.includes('TANGGAL') || h.includes('DATE') || h.includes('TIME') || h.includes('CHECK IN') || h.includes('JAM');
-  };
-
-  const formatCellValue = (value: any, header: string) => {
+  const formatCellValue = (value: any, isDateCol: boolean) => {
     if (value === null || value === undefined) return '';
     const str = String(value).trim();
     if (!str) return '';
 
-    if (isDateColumn(header)) {
-      // 1. Handle serial dates (numeric)
-      // Standardize comma to dot for parsing
+    if (isDateCol) {
       const normalizedStr = str.replace(',', '.');
-      // Look for a numeric value that represents a serial date
-      // Era 2020-2030 is roughly 43831 to 51136. 0.xxx are time-only serials.
       if (/^\d{5}(\.\d+)?$/.test(normalizedStr) || (/^0\.\d+$/.test(normalizedStr)) || (/^\d+\.\d+$/.test(normalizedStr) && parseFloat(normalizedStr) > 30000)) {
         const serial = parseFloat(normalizedStr);
         const date = new Date(Math.round((serial - 25569) * 86400 * 1000));
-        
-        // If it's a pure time serial (< 1), only show time
         const showDate = serial >= 1;
-        
         return date.toLocaleString('id-ID', {
           day: showDate ? '2-digit' : undefined,
           month: showDate ? '2-digit' : undefined,
@@ -68,14 +55,13 @@ export function DetailModal({ isOpen, onClose, title, headers, rows }: DetailMod
           'juli': 6, 'agustus': 7, 'september': 8, 'oktober': 9, 'november': 10, 'desember': 11,
           'jan': 0, 'feb': 1, 'mar': 2, 'apr': 3, 'mei': 4, 'jun': 5, 'jul': 6, 'agu': 7, 'sep': 8, 'okt': 9, 'nov': 10, 'des': 11
         };
-        
-        // Separate date and time by searching for first space or T (ISO)
+
         let dateStr = s;
         let timeStr = '';
         const spaceIdx = s.indexOf(' ');
         const tIdx = s.indexOf('T');
         const splitIdx = spaceIdx !== -1 ? spaceIdx : (tIdx !== -1 ? tIdx : -1);
-        
+
         if (splitIdx !== -1) {
           dateStr = s.substring(0, splitIdx).trim();
           timeStr = s.substring(splitIdx + 1).trim();
@@ -87,13 +73,12 @@ export function DetailModal({ isOpen, onClose, title, headers, rows }: DetailMod
           let monthStr = dateParts[1];
           let month = months[monthStr];
           let year = parseInt(dateParts[2]);
-          
+
           if (isNaN(month)) {
             month = parseInt(monthStr) - 1;
           }
 
           if (isNaN(month) || month < 0 || month > 11) {
-            // Try YYYY-MM-DD
             day = parseInt(dateParts[2]);
             monthStr = dateParts[1];
             month = months[monthStr];
@@ -103,13 +88,11 @@ export function DetailModal({ isOpen, onClose, title, headers, rows }: DetailMod
 
           if (!isNaN(day) && !isNaN(month) && !isNaN(year) && year > 1900) {
             const date = new Date(year, month, day);
-            
-            // Handle time part
             if (timeStr) {
-               const timeMatch = timeStr.match(/(\d{1,2})[:.](\d{1,2})([:.](\d{1,2}))?/);
-               if (timeMatch) {
-                 date.setHours(parseInt(timeMatch[1]), parseInt(timeMatch[2]), parseInt(timeMatch[4] || '0'));
-               }
+              const timeMatch = timeStr.match(/(\d{1,2})[:.](\d{1,2})([:.](\d{1,2}))?/);
+              if (timeMatch) {
+                date.setHours(parseInt(timeMatch[1]), parseInt(timeMatch[2]), parseInt(timeMatch[4] || '0'));
+              }
             }
             return date;
           }
@@ -132,6 +115,25 @@ export function DetailModal({ isOpen, onClose, title, headers, rows }: DetailMod
     }
 
     return str;
+  };
+
+  if (!isOpen) return null;
+
+  const totalPages = Math.max(1, Math.ceil(rows.length / ROWS_PER_PAGE));
+  const safePage = Math.min(currentPage, totalPages);
+  const startOffset = (safePage - 1) * ROWS_PER_PAGE;
+  const visibleRows = rows.slice(startOffset, startOffset + ROWS_PER_PAGE);
+
+  const handleExportExcel = () => {
+    const formattedRows = rows.map(row =>
+      row.map((cell, j) => formatCellValue(cell, Boolean(dateColFlags[j])))
+    );
+
+    const ws = XLSX.utils.aoa_to_sheet([headers, ...formattedRows]);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Data Detail");
+
+    XLSX.writeFile(wb, `${title.replace(/\s+/g, '_')}_${new Date().getTime()}.xlsx`);
   };
 
   return (
@@ -193,12 +195,12 @@ export function DetailModal({ isOpen, onClose, title, headers, rows }: DetailMod
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.length > 0 ? (
-                    rows.map((row, i) => (
-                      <tr key={i} className="border-b border-gray-100 hover:bg-blue-50/30 transition-colors">
+                  {visibleRows.length > 0 ? (
+                    visibleRows.map((row, i) => (
+                      <tr key={startOffset + i} className="border-b border-gray-100 hover:bg-blue-50/30 transition-colors">
                         {row.map((cell, j) => (
                           <td key={j} className="px-4 py-3 text-[11px] font-medium text-gray-700 whitespace-nowrap border-r border-gray-100 last:border-0">
-                            {formatCellValue(cell, headers[j])}
+                            {formatCellValue(cell, Boolean(dateColFlags[j]))}
                           </td>
                         ))}
                       </tr>
@@ -216,10 +218,31 @@ export function DetailModal({ isOpen, onClose, title, headers, rows }: DetailMod
           </div>
 
           {/* Footer */}
-          <div className="bg-gray-100 p-3 border-t border-gray-200 flex justify-between items-center">
+          <div className="bg-gray-100 p-3 border-t border-gray-200 flex flex-wrap justify-between items-center gap-3">
             <p className="text-[10px] font-bold text-gray-400 tracking-widest uppercase">
-              TOTAL: {rows.length} BARIS DATA
+              MENAMPILKAN {rows.length === 0 ? 0 : startOffset + 1}-{Math.min(startOffset + ROWS_PER_PAGE, rows.length)} DARI TOTAL: {rows.length} BARIS DATA
             </p>
+            {totalPages > 1 && (
+              <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-lg p-0.5 shadow-sm">
+                <button
+                  onClick={() => setCurrentPage(prev => Math.max(1, prev - 1))}
+                  disabled={safePage === 1}
+                  className="px-2.5 py-1 rounded text-[10px] text-brand-primary font-black disabled:opacity-30 disabled:cursor-not-allowed hover:bg-gray-50 transition-colors"
+                >
+                  PREV
+                </button>
+                <span className="text-[10px] font-black tracking-tight text-gray-600 px-2 min-w-[70px] text-center">
+                  HLM {safePage} / {totalPages}
+                </span>
+                <button
+                  onClick={() => setCurrentPage(prev => Math.min(totalPages, prev + 1))}
+                  disabled={safePage === totalPages}
+                  className="px-2.5 py-1 rounded text-[10px] text-brand-primary font-black disabled:opacity-30 disabled:cursor-not-allowed hover:bg-gray-50 transition-colors"
+                >
+                  NEXT
+                </button>
+              </div>
+            )}
             <p className="text-[10px] font-black text-gray-300 tracking-[0.3em] uppercase">
               PLN ELECTRICITY SERVICES • UL SOLOK
             </p>

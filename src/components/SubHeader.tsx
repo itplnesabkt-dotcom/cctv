@@ -1,5 +1,5 @@
 import React from 'react';
-import { Filter, Calendar, ChevronDown, Search, RotateCcw, RefreshCw } from 'lucide-react';
+import { Filter, ChevronDown, RotateCcw, RefreshCw, AlertTriangle } from 'lucide-react';
 
 interface SubHeaderProps {
   lastSync: string;
@@ -23,9 +23,12 @@ interface SubHeaderProps {
   activeTab: 'CCTV' | 'ANOMALI' | 'OVER_SLA' | 'RATING' | 'YANTEK_OPTIMITATION' | 'ADMIN';
   selectedMonth?: string;
   onMonthChange?: (month: string) => void;
+  onForceSync?: () => void;
+  isRefreshing?: boolean;
+  syncError?: string | null;
 }
 
-export const SubHeader: React.FC<SubHeaderProps> = ({ 
+export const SubHeader: React.FC<SubHeaderProps> = React.memo(({ 
   lastSync, 
   summary, 
   selectedUlp, 
@@ -37,7 +40,10 @@ export const SubHeader: React.FC<SubHeaderProps> = ({
   onEndDateChange,
   activeTab,
   selectedMonth,
-  onMonthChange
+  onMonthChange,
+  onForceSync,
+  isRefreshing = false,
+  syncError = null
 }) => {
   return (
     <div className="bg-white border-b border-gray-200 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
@@ -105,7 +111,7 @@ export const SubHeader: React.FC<SubHeaderProps> = ({
           </div>
 
           {/* ANOMALI Badge */}
-          <div className="bg-amber-50 border border-amber-200 text-amber-905 rounded-xl px-3 py-1 flex flex-col justify-center shadow-sm">
+          <div className="bg-amber-50 border border-amber-200 text-amber-950 rounded-xl px-3 py-1 flex flex-col justify-center shadow-sm">
             <div className="flex items-center gap-1">
               <span className="w-1.5 h-1.5 bg-amber-500 rounded-full animate-pulse" />
               <span className="text-[9px] font-black tracking-wider text-amber-800 uppercase">DATA ANOMALI</span>
@@ -118,10 +124,23 @@ export const SubHeader: React.FC<SubHeaderProps> = ({
             </div>
           </div>
 
-          {/* Synchronized date info */}
-          <div className="hidden xl:flex items-center gap-1.5 text-gray-400 pl-2">
-            <RefreshCw size={10} className="animate-spin-slow animate-pulse" />
-            <span className="text-[8px] font-black uppercase tracking-wider">SYNC: {lastSync}</span>
+          {/* Synchronized date info & sync status */}
+          <div className="flex flex-col justify-center pl-2 gap-0.5">
+            <div className="flex items-center gap-1.5 text-gray-400">
+              <RefreshCw size={10} className={isRefreshing ? "animate-spin text-brand-secondary" : "animate-spin-slow animate-pulse"} />
+              <span className="text-[8px] font-black uppercase tracking-wider">SYNC: {lastSync}</span>
+            </div>
+            {syncError && (
+              <div
+                title={syncError}
+                className="flex items-center gap-1 text-red-600 bg-red-50 border border-red-200 rounded px-1.5 py-0.5"
+              >
+                <AlertTriangle size={9} className="shrink-0" />
+                <span className="text-[8px] font-black uppercase tracking-wider whitespace-nowrap">
+                  SINKRONISASI GAGAL (DATA TERAKHIR DIPERTAHANKAN)
+                </span>
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -204,11 +223,15 @@ export const SubHeader: React.FC<SubHeaderProps> = ({
           <RotateCcw size={18} />
         </button>
 
-        <button className="bg-brand-secondary text-white px-6 py-2.5 rounded-xl font-black text-xs tracking-widest flex items-center gap-2 shadow-lg shadow-brand-secondary/20 hover:scale-[1.02] active:scale-[0.98] transition-all">
-          <RefreshCw size={14} />
-          SINKRON PAKSA
+        <button
+          onClick={onForceSync}
+          disabled={isRefreshing}
+          className="bg-brand-secondary text-white px-6 py-2.5 rounded-xl font-black text-xs tracking-widest flex items-center gap-2 shadow-lg shadow-brand-secondary/20 hover:scale-[1.02] active:scale-[0.98] transition-all disabled:opacity-60 disabled:cursor-wait"
+        >
+          <RefreshCw size={14} className={isRefreshing ? "animate-spin" : ""} />
+          {isRefreshing ? "MENYINKRON..." : "SINKRON PAKSA"}
         </button>
       </div>
     </div>
   );
-};
+});

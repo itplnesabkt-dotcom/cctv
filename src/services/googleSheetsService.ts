@@ -1,10 +1,160 @@
 import Papa from 'papaparse';
 import { DashboardData, OfficerPerformance, ULPPerformance, ReguPerformance, CCTVUsage, OverSLAData, RatingData, AnomaliData, OfficerRating, KPRating, ULPRating } from '../types';
+import { getAllStoredSheets, putStoredSheet, touchStoredSheetMeta } from './sheetCacheDb';
+
+const WORKER_PARSE_THRESHOLD = 50_000;
+const MAX_CSV_WORKERS = 3;
+let csvWorkerSeq = 1;
+let csvWorkerPoolBroken = false;
+
+interface CsvWorkerSlot {
+  worker: Worker;
+  active: number;
+  pending: Map<number, { resolve: (rows: any[][]) => void; reject: (err: Error) => void }>;
+}
+
+const csvWorkerPool: CsvWorkerSlot[] = [];
+
+function createCsvWorkerSlot(): CsvWorkerSlot | null {
+  if (csvWorkerPoolBroken || typeof Worker === 'undefined') {
+    return null;
+  }
+  try {
+    const worker = new Worker(new URL('./csvWorker.ts', import.meta.url), { type: 'module' });
+    const slot: CsvWorkerSlot = {
+      worker,
+      active: 0,
+      pending: new Map(),
+    };
+    worker.onmessage = (event: MessageEvent<{ id: number; rows?: any[][]; error?: string }>) => {
+      const { id, rows, error } = event.data || {};
+      const pending = slot.pending.get(id);
+      if (!pending) return;
+      slot.pending.delete(id);
+      slot.active = Math.max(0, slot.active - 1);
+      if (error) {
+        pending.reject(new Error(error));
+      } else {
+        pending.resolve(rows || []);
+      }
+    };
+    worker.onerror = (err) => {
+      const rejectErr = new Error(err?.message || 'CSV worker crashed');
+      slot.pending.forEach(({ reject }) => reject(rejectErr));
+      slot.pending.clear();
+      slot.active = 0;
+      const idx = csvWorkerPool.indexOf(slot);
+      if (idx !== -1) csvWorkerPool.splice(idx, 1);
+      if (csvWorkerPool.length === 0) {
+        csvWorkerPoolBroken = true;
+      }
+    };
+    csvWorkerPool.push(slot);
+    return slot;
+  } catch {
+    csvWorkerPoolBroken = true;
+    return null;
+  }
+}
+
+function getLeastBusyCsvWorker(): CsvWorkerSlot | null {
+  if (csvWorkerPoolBroken || typeof Worker === 'undefined') {
+    return null;
+  }
+  const targetPoolSize = Math.min(
+    MAX_CSV_WORKERS,
+    Math.max(1, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 2)
+  );
+  if (csvWorkerPool.length < targetPoolSize) {
+    const idleExisting = csvWorkerPool.find(s => s.active === 0);
+    if (idleExisting) return idleExisting;
+    const created = createCsvWorkerSlot();
+    if (created) return created;
+  }
+  if (csvWorkerPool.length === 0) {
+    return createCsvWorkerSlot();
+  }
+  let best = csvWorkerPool[0];
+  for (let i = 1; i < csvWorkerPool.length; i++) {
+    if (csvWorkerPool[i].active < best.active) {
+      best = csvWorkerPool[i];
+    }
+  }
+  return best;
+}
+
+async function parseCsvAsync(csvText: string): Promise<any[][]> {
+  if (csvText.length >= WORKER_PARSE_THRESHOLD) {
+    const slot = getLeastBusyCsvWorker();
+    if (slot) {
+      try {
+        return await new Promise<any[][]>((resolve, reject) => {
+          const id = csvWorkerSeq++;
+          slot.active++;
+          slot.pending.set(id, { resolve, reject });
+          slot.worker.postMessage({ id, csvText });
+        });
+      } catch {
+        // Fall back to synchronous PapaParse below
+      }
+    }
+  }
+
+  return new Promise<any[][]>((resolve, reject) => {
+    Papa.parse(csvText, {
+      header: false,
+      delimiter: ',',
+      skipEmptyLines: true,
+      complete: (results) => resolve(results.data as any[][]),
+      error: (err) => reject(err),
+    });
+  });
+}
+
+const cleanUlpMemo = new Map<string, string>();
+const checkCctvMemo = new Map<string, boolean>();
+const validCctvPairMemo = new Map<string, boolean>();
+
+function fastCheckCctv(val: any): boolean {
+  const raw = val == null ? "" : String(val);
+  if (!raw || raw === "-") return false;
+  const cached = checkCctvMemo.get(raw);
+  if (cached !== undefined) return cached;
+  const s = raw.toUpperCase();
+  const res = (!s || s === "-" || s.includes("TIDAK"))
+    ? false
+    : (s.includes("CCTV") || s.includes("PAKAI") || s.includes("YA") || s.includes("VIDEO") || s.includes("FOTO") || s.includes("ADA"));
+  if (checkCctvMemo.size > 1000) checkCctvMemo.clear();
+  checkCctvMemo.set(raw, res);
+  return res;
+}
+
+interface RowPreindexEntry {
+  key: string;
+  timestamps: Float64Array;
+  flags: Uint8Array; // bit 0: isValidCctvRow, bit 1: hasNameOrRegu, bit 2: isCctv
+}
+
+const rowPreindexWeakCache = new WeakMap<any[][], RowPreindexEntry>();
+const anomaliInvariantWeakCache = new WeakMap<any[][], { key: string; timestamps: Float64Array; fullAnomCount: number; latestAnomaliDateMs: number }>();
+
+interface CompiledCacheEntry {
+  key: string;
+  woRows: any[][];
+  poRows: any[][];
+  anomaliRows: any[][];
+  vccRows: any[][] | undefined;
+  reguRows: any[][] | undefined;
+  petugasRows: any[][] | undefined;
+  data: DashboardData;
+}
+const compiledResultCache: CompiledCacheEntry[] = [];
+const MAX_COMPILED_CACHE = 4;
 
 export class GoogleSheetsService {
   private static SPREADSHEET_ID = "1lMwrFdf-VKmmWWZ_UU_XGkvhUWvH-t16ZL4lSjDbPRU";
 
-  // Cache configuration (5-minute memory cache for transactional sheets, 30-minute for master tables)
+  // Cache configuration (5-minute memory/IDB cache for transactional sheets, 30-minute for master tables)
   private static CACHE_DURATION_MS = 5 * 60 * 1000;
   private static MASTER_CACHE_DURATION_MS = 30 * 60 * 1000;
   private static woCache: any[][] | null = null;
@@ -13,26 +163,160 @@ export class GoogleSheetsService {
   private static vccDataCache: any[][] | null = null;
   private static reguCache: any[][] | null = null;
   private static petugasCache: any[][] | null = null;
+  private static sheetEtags = new Map<string, string>();
+  private static sheetFetchedAt = new Map<string, number>();
   private static lastCacheFetch: number = 0;
   private static lastMasterCacheFetch: number = 0;
   private static rateLimitCooldownUntil: number = 0;
+  private static lastSyncError: string | null = null;
+  private static hydratedFromDb = false;
+  private static inFlightHydrationPromise: Promise<void> | null = null;
   private static inFlightRefreshPromise: Promise<void> | null = null;
-  private static inFlightSheetPromises = new Map<string, Promise<any[][]>>();
+  private static inFlightSheetPromises = new Map<string, Promise<{ rows: any[][]; csvText?: string; etag: string; fetchedAt: number; notModified?: boolean }>>();
 
-  private static async refreshLiveSheetsIfNeeded(): Promise<void> {
-    if (this.inFlightRefreshPromise) {
+  public static async hydrateFromIndexedDb(): Promise<boolean> {
+    if (this.hydratedFromDb) {
+      return Boolean(this.woCache && this.woCache.length > 1);
+    }
+    if (this.inFlightHydrationPromise) {
+      await this.inFlightHydrationPromise;
+      return Boolean(this.woCache && this.woCache.length > 1);
+    }
+
+    this.inFlightHydrationPromise = (async () => {
+      try {
+        const stored = await getAllStoredSheets();
+        if (!stored || stored.length === 0) return;
+
+        let minDynamicFetchedAt = Number.POSITIVE_INFINITY;
+        let minMasterFetchedAt = Number.POSITIVE_INFINITY;
+        let dynamicFound = 0;
+        let masterFound = 0;
+
+        const parsedEntries = await Promise.all(
+          stored.map(async (item) => {
+            if (!item || !item.sheetName) return null;
+            let rows: any[][] | null = null;
+            if (typeof item.csvText === 'string' && item.csvText.length > 0) {
+              rows = await parseCsvAsync(item.csvText);
+            } else if (Array.isArray(item.rows) && item.rows.length > 0) {
+              rows = item.rows;
+            }
+            if (!rows || rows.length === 0) return null;
+            return { item, rows };
+          })
+        );
+
+        for (const entry of parsedEntries) {
+          if (!entry) continue;
+          const { item, rows } = entry;
+          const upper = item.sheetName.toUpperCase();
+          if (item.etag) this.sheetEtags.set(upper, item.etag);
+          if (item.fetchedAt) this.sheetFetchedAt.set(upper, item.fetchedAt);
+
+          if (upper === "WO" && !this.woCache) {
+            this.woCache = rows;
+            dynamicFound++;
+            minDynamicFetchedAt = Math.min(minDynamicFetchedAt, item.fetchedAt || 0);
+          } else if (upper === "PO" && !this.poCache) {
+            this.poCache = rows;
+            dynamicFound++;
+            minDynamicFetchedAt = Math.min(minDynamicFetchedAt, item.fetchedAt || 0);
+          } else if (upper === "ANOMALI" && !this.anomaliCache) {
+            this.anomaliCache = rows;
+            dynamicFound++;
+            minDynamicFetchedAt = Math.min(minDynamicFetchedAt, item.fetchedAt || 0);
+          } else if (upper === "VCC_DATA" && !this.vccDataCache) {
+            this.vccDataCache = rows;
+            dynamicFound++;
+            minDynamicFetchedAt = Math.min(minDynamicFetchedAt, item.fetchedAt || 0);
+          } else if (upper === "REGU" && !this.reguCache) {
+            this.reguCache = rows;
+            masterFound++;
+            minMasterFetchedAt = Math.min(minMasterFetchedAt, item.fetchedAt || 0);
+          } else if (upper === "PETUGAS" && !this.petugasCache) {
+            this.petugasCache = rows;
+            masterFound++;
+            minMasterFetchedAt = Math.min(minMasterFetchedAt, item.fetchedAt || 0);
+          }
+        }
+
+        if (dynamicFound >= 4 && minDynamicFetchedAt !== Number.POSITIVE_INFINITY) {
+          this.lastCacheFetch = Math.max(this.lastCacheFetch, minDynamicFetchedAt);
+        }
+        if (masterFound === 2 && minMasterFetchedAt !== Number.POSITIVE_INFINITY) {
+          this.lastMasterCacheFetch = Math.max(this.lastMasterCacheFetch, minMasterFetchedAt);
+        }
+      } catch {
+        // Ignore IndexedDB hydration errors cleanly
+      } finally {
+        this.hydratedFromDb = true;
+      }
+    })().finally(() => {
+      this.inFlightHydrationPromise = null;
+    });
+
+    await this.inFlightHydrationPromise;
+    return Boolean(this.woCache && this.woCache.length > 1);
+  }
+
+  public static hasCachedLiveData(): boolean {
+    return Boolean(this.woCache && this.woCache.length > 1);
+  }
+
+  public static getLastSyncError(): string | null {
+    return this.lastSyncError;
+  }
+
+  public static getCachedDataSync(
+    startDate: string,
+    endDate: string,
+    selectedUlp: string
+  ): DashboardData | null {
+    if (!this.woCache || this.woCache.length <= 1) {
+      return null;
+    }
+    const compiled = this.compileDashboardDataFromRaw(
+      this.woCache,
+      this.poCache || [],
+      this.anomaliCache || [],
+      startDate,
+      endDate,
+      selectedUlp,
+      this.vccDataCache || [],
+      this.reguCache || [],
+      this.petugasCache || []
+    );
+    if (this.lastCacheFetch > 0) {
+      compiled.summary.lastSync = new Date(this.lastCacheFetch).toLocaleString('id-ID');
+    }
+    return compiled;
+  }
+
+  private static async refreshLiveSheetsIfNeeded(options?: { forceRefresh?: boolean }): Promise<void> {
+    const forceRefresh = Boolean(options?.forceRefresh);
+    if (this.inFlightRefreshPromise && !forceRefresh) {
       return this.inFlightRefreshPromise;
+    }
+    if (this.inFlightRefreshPromise && forceRefresh) {
+      await this.inFlightRefreshPromise.catch(() => undefined);
     }
 
     const now = Date.now();
     const needsDynamic =
+      forceRefresh ||
       !this.woCache ||
+      this.woCache.length <= 1 ||
       !this.poCache ||
+      this.poCache.length <= 1 ||
       !this.anomaliCache ||
+      this.anomaliCache.length <= 1 ||
       !this.vccDataCache ||
+      this.vccDataCache.length <= 1 ||
       (now - this.lastCacheFetch > this.CACHE_DURATION_MS);
 
     const needsMaster =
+      forceRefresh ||
       !this.reguCache ||
       this.reguCache.length <= 1 ||
       !this.petugasCache ||
@@ -45,6 +329,7 @@ export class GoogleSheetsService {
 
     // If we are in a server-reported 429 cooldown and already have live data (including master sheets), retain it silently
     if (
+      !forceRefresh &&
       now < this.rateLimitCooldownUntil &&
       this.woCache &&
       this.woCache.length > 1 &&
@@ -58,38 +343,64 @@ export class GoogleSheetsService {
 
     const runRefresh = async () => {
       console.log("Fetching live sheets from Spreadsheet ID: " + this.SPREADSHEET_ID);
+      let refreshFailedMessage: string | null = null;
 
-      const safeFetchSheet = async (sheetName: string, existingCache: any[][] | null, required = false): Promise<any[][]> => {
-        if (Date.now() < this.rateLimitCooldownUntil) {
-          if (existingCache && existingCache.length > 1) return existingCache;
+      const safeFetchSheet = async (
+        sheetName: string,
+        existingCache: any[][] | null,
+        required = false
+      ): Promise<any[][]> => {
+        if (!forceRefresh && Date.now() < this.rateLimitCooldownUntil) {
+          if (existingCache && existingCache.length > 1) {
+            refreshFailedMessage = refreshFailedMessage || "Rate limit Google Sheets aktif";
+            return existingCache;
+          }
           if (!required) return [];
         }
         try {
-          return await this.fetchSheetDataRaw(sheetName);
+          const upper = sheetName.toUpperCase();
+          const result = await this.fetchSheetDataRaw(sheetName, {
+            forceRefresh,
+            existingEtag: forceRefresh ? undefined : this.sheetEtags.get(upper),
+            existingRows: existingCache,
+          });
+          if (result.etag) this.sheetEtags.set(upper, result.etag);
+          if (result.fetchedAt) this.sheetFetchedAt.set(upper, result.fetchedAt);
+          if (result.notModified && result.etag) {
+            touchStoredSheetMeta(upper, result.etag, Date.now()).catch(() => undefined);
+          } else if (!result.notModified && result.rows.length > 0 && result.csvText) {
+            putStoredSheet({
+              sheetName: upper,
+              csvText: result.csvText,
+              etag: result.etag,
+              fetchedAt: result.fetchedAt || Date.now(),
+            }).catch(() => undefined);
+          }
+          return result.rows;
         } catch (err: any) {
+          const msg = err?.message || String(err);
+          refreshFailedMessage = refreshFailedMessage || msg;
           if (existingCache && existingCache.length > 1) {
-            console.warn(`Failed refreshing ${sheetName} sheet, retaining existing live cache:`, err?.message || err);
+            console.warn(`Failed refreshing ${sheetName} sheet, retaining existing live cache:`, msg);
             return existingCache;
           }
           if (required) throw err;
-          console.warn(`Failed fetching ${sheetName} sheet, using empty fallback:`, err?.message || err);
+          console.warn(`Failed fetching ${sheetName} sheet, keeping empty fallback:`, msg);
           return [];
         }
       };
 
-      let rawWo: any[][] = this.woCache || [];
-      let rawPo: any[][] = this.poCache || [];
-      let rawAnomali: any[][] = this.anomaliCache || [];
-      let rawVcc: any[][] = this.vccDataCache || [];
-      let rawRegu: any[][] = this.reguCache || [];
-      let rawPetugas: any[][] = this.petugasCache || [];
+      // Fetch all needed sheets in parallel (proxy paces upstream Google requests & Cloudflare caches per sheet)
+      const [rawRegu, rawPetugas, rawWo, rawAnomali, rawPo, rawVcc] = await Promise.all([
+        needsMaster ? safeFetchSheet("REGU", this.reguCache) : Promise.resolve(this.reguCache || []),
+        needsMaster ? safeFetchSheet("PETUGAS", this.petugasCache) : Promise.resolve(this.petugasCache || []),
+        needsDynamic ? safeFetchSheet("WO", this.woCache, true) : Promise.resolve(this.woCache || []),
+        needsDynamic ? safeFetchSheet("ANOMALI", this.anomaliCache) : Promise.resolve(this.anomaliCache || []),
+        needsDynamic ? safeFetchSheet("PO", this.poCache) : Promise.resolve(this.poCache || []),
+        needsDynamic ? safeFetchSheet("VCC_DATA", this.vccDataCache) : Promise.resolve(this.vccDataCache || []),
+      ]);
 
-      // Fetch tiny master lookup sheets (REGU & PETUGAS) FIRST so officer regu mapping is always populated
       if (needsMaster) {
-        [rawRegu, rawPetugas] = await Promise.all([
-          safeFetchSheet("REGU", this.reguCache),
-          safeFetchSheet("PETUGAS", this.petugasCache),
-        ]);
         if (rawRegu.length > 1) this.reguCache = rawRegu;
         if (rawPetugas.length > 1) this.petugasCache = rawPetugas;
         if (this.reguCache && this.reguCache.length > 1 && this.petugasCache && this.petugasCache.length > 1) {
@@ -97,24 +408,17 @@ export class GoogleSheetsService {
         }
       }
 
-      if (needsDynamic) {
-        [rawWo, rawAnomali] = await Promise.all([
-          safeFetchSheet("WO", this.woCache, true),
-          safeFetchSheet("ANOMALI", this.anomaliCache),
-        ]);
-        [rawPo, rawVcc] = await Promise.all([
-          safeFetchSheet("PO", this.poCache),
-          safeFetchSheet("VCC_DATA", this.vccDataCache),
-        ]);
-
-        if (rawWo && rawWo.length > 1) {
-          this.woCache = rawWo;
-          this.poCache = rawPo && rawPo.length > 1 ? rawPo : (this.poCache && this.poCache.length > 1 ? this.poCache : [["No Tugas", "Tgl Catat", "Posko", "Personil Yantek", "CCTV", "Status"]]);
-          this.anomaliCache = rawAnomali && rawAnomali.length > 1 ? rawAnomali : (this.anomaliCache && this.anomaliCache.length > 1 ? this.anomaliCache : [["Timestamp", "NOMOR WO YANTEK DENGAN CCTV", "POSKO ULP", "USER REGU", "TANGGAL WO", "Anomali", "KETERANGAN ANOMALI"]]);
-          this.vccDataCache = rawVcc && rawVcc.length > 1 ? rawVcc : (this.vccDataCache || []);
+      if (needsDynamic && rawWo && rawWo.length > 1) {
+        this.woCache = rawWo;
+        if (rawPo && rawPo.length > 1) this.poCache = rawPo;
+        if (rawAnomali && rawAnomali.length > 1) this.anomaliCache = rawAnomali;
+        if (rawVcc && rawVcc.length > 1) this.vccDataCache = rawVcc;
+        if (!refreshFailedMessage) {
           this.lastCacheFetch = Date.now();
         }
       }
+
+      this.lastSyncError = refreshFailedMessage;
     };
 
     this.inFlightRefreshPromise = runRefresh().finally(() => {
@@ -126,142 +430,264 @@ export class GoogleSheetsService {
   /**
    * Fetches data for the dashboard.
    * Prioritizes real Google Sheet values from the spreadsheet ID or custom localStorage links.
-   * Falls back to high-fidelity, synchronized mock data in case of CORS or network failures.
+   * Never fabricates mock numbers if live fetching fails; retains last known live cache when available.
    */
   public static async fetchData(
     startDate: string,
     endDate: string,
-    selectedUlp: string
+    selectedUlp: string,
+    options?: { forceRefresh?: boolean }
   ): Promise<DashboardData> {
-    const storedUrlWo = localStorage.getItem('google_sheet_url_wo');
-    const storedUrlPo = localStorage.getItem('google_sheet_url_po');
+    const storedUrlWo = typeof localStorage !== 'undefined' ? localStorage.getItem('google_sheet_url_wo') : null;
+    const storedUrlPo = typeof localStorage !== 'undefined' ? localStorage.getItem('google_sheet_url_po') : null;
 
-    // If custom URLs are configured, try to parse them directly
     if (storedUrlWo || storedUrlPo) {
       try {
-        return await this.fetchAndParseRealSheets(storedUrlWo, storedUrlPo, startDate, endDate, selectedUlp);
-      } catch (err) {
-        console.warn("Failed fetching from custom localStorage sheets, falling back:", err);
+        const customData = await this.fetchAndParseRealSheets(storedUrlWo, storedUrlPo, startDate, endDate, selectedUlp);
+        this.lastSyncError = null;
+        return customData;
+      } catch (err: any) {
+        this.lastSyncError = err?.message || "Gagal membaca URL Google Sheets kustom.";
+        console.warn("Failed fetching from custom localStorage sheets, trying standard live sheets:", err);
       }
     }
 
+    await this.hydrateFromIndexedDb();
+
+    let refreshError: any = null;
     try {
-      await this.refreshLiveSheetsIfNeeded();
-
-      if (this.woCache && this.woCache.length > 1) {
-        return this.compileDashboardDataFromRaw(
-          this.woCache, 
-          this.poCache || [], 
-          this.anomaliCache || [], 
-          startDate, 
-          endDate, 
-          selectedUlp,
-          this.vccDataCache || [],
-          this.reguCache || [],
-          this.petugasCache || []
-        );
-      }
+      await this.refreshLiveSheetsIfNeeded(options);
     } catch (err: any) {
-      console.warn("Live sheet fetch unavailable, using fallback dataset:", err?.message || err);
+      refreshError = err;
+      this.lastSyncError = err?.message || "Gagal menyinkronkan Google Sheets.";
+      console.warn("Live sheet refresh failed:", this.lastSyncError);
     }
 
-    // Default Fallback
-    return this.generateMockDashboardData(startDate, endDate, selectedUlp);
+    if (this.woCache && this.woCache.length > 1) {
+      const compiled = this.compileDashboardDataFromRaw(
+        this.woCache,
+        this.poCache || [],
+        this.anomaliCache || [],
+        startDate,
+        endDate,
+        selectedUlp,
+        this.vccDataCache || [],
+        this.reguCache || [],
+        this.petugasCache || []
+      );
+      if (this.lastCacheFetch > 0) {
+        compiled.summary.lastSync = new Date(this.lastCacheFetch).toLocaleString('id-ID');
+      }
+      if (refreshError && !this.lastSyncError) {
+        this.lastSyncError = refreshError?.message || "Sinkronisasi gagal.";
+      }
+      return compiled;
+    }
+
+    throw refreshError || new Error("Gagal mengambil data Google Sheets dan belum ada cache lokal yang tersedia.");
   }
 
   /**
-   * Fetches raw sheet CSV via server proxy and parses using Papa.parse
+   * Fetches raw sheet CSV via server proxy (unpaged for max throughput, with ETag 304 support & Web Worker parsing)
    */
-  private static async parseCsvPage(url: string): Promise<{ rows: any[][]; totalPages: number }> {
-    const response = await fetch(url);
-    if (!response.ok) {
-      if (response.status === 429) {
-        const retryAfterRaw = response.headers.get("Retry-After");
-        const retrySec = retryAfterRaw ? parseInt(retryAfterRaw, 10) : 30;
-        const cooldownMs = (!isNaN(retrySec) && retrySec > 0 ? retrySec : 30) * 1000;
-        this.rateLimitCooldownUntil = Math.max(this.rateLimitCooldownUntil, Date.now() + cooldownMs);
+  private static async fetchSheetCsvUnpaged(
+    url: string,
+    existingEtag?: string,
+    existingRows?: any[][] | null,
+    forceRefresh = false
+  ): Promise<{ rows: any[][]; csvText?: string; etag: string; fetchedAt: number; notModified: boolean }> {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 90000);
+    try {
+      const headers: Record<string, string> = {};
+      if (!forceRefresh && existingEtag && existingRows && existingRows.length > 1) {
+        headers["If-None-Match"] = existingEtag;
       }
-      const err: any = new Error(`Google Sheet fetch via proxy failed with status ${response.status}`);
-      err.status = response.status;
-      throw err;
-    }
-    const csvText = await response.text();
-    if (!csvText || csvText.charCodeAt(0) === 0x1f || csvText.startsWith("\uFFFD") || csvText.trimStart().startsWith("<!DOCTYPE html") || csvText.trimStart().startsWith("<html")) {
-      throw new Error("Received invalid or binary response instead of CSV");
-    }
-    const totalPages = Math.max(1, parseInt(response.headers.get("X-Total-Pages") || "1", 10) || 1);
-    const rows = await new Promise<any[][]>((resolve, reject) => {
-      Papa.parse(csvText, {
-        header: false,
-        skipEmptyLines: true,
-        complete: (results) => resolve(results.data as any[][]),
-        error: (err) => reject(err)
+
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers,
+        cache: forceRefresh ? "no-store" : "default",
       });
-    });
-    return { rows, totalPages };
+      const fetchedAtHeader = response.headers.get("X-Sheet-Fetched-At");
+      const fetchedAt = fetchedAtHeader ? (parseInt(fetchedAtHeader, 10) || Date.now()) : Date.now();
+      const etag = response.headers.get("ETag") || existingEtag || "";
+
+      if (response.status === 304 && existingRows && existingRows.length > 1) {
+        return { rows: existingRows, etag, fetchedAt, notModified: true };
+      }
+
+      if (!response.ok) {
+        if (response.status === 429) {
+          const retryAfterRaw = response.headers.get("Retry-After");
+          const retrySec = retryAfterRaw ? parseInt(retryAfterRaw, 10) : 30;
+          const cooldownMs = (!isNaN(retrySec) && retrySec > 0 ? retrySec : 30) * 1000;
+          this.rateLimitCooldownUntil = Math.max(this.rateLimitCooldownUntil, Date.now() + cooldownMs);
+        }
+        const err: any = new Error(`Google Sheet fetch via proxy failed with status ${response.status}`);
+        err.status = response.status;
+        throw err;
+      }
+
+      const csvText = await response.text();
+      if (!csvText || csvText.charCodeAt(0) === 0x1f || csvText.startsWith("\uFFFD") || csvText.trimStart().startsWith("<!DOCTYPE html") || csvText.trimStart().startsWith("<html")) {
+        throw new Error("Received invalid or binary response instead of CSV");
+      }
+
+      const rows = await parseCsvAsync(csvText);
+      return { rows, csvText, etag, fetchedAt, notModified: false };
+    } finally {
+      clearTimeout(timeoutId);
+    }
   }
 
-  private static async fetchSheetDataRaw(sheetName: string): Promise<any[][]> {
-    const existing = this.inFlightSheetPromises.get(sheetName);
+  private static async fetchSheetCsvPagedFallback(
+    sheetName: string,
+    forceRefresh = false
+  ): Promise<{ rows: any[][]; csvText?: string; etag: string; fetchedAt: number; notModified: boolean }> {
+    const base = `/api/sheets?sheetName=${encodeURIComponent(sheetName)}&paged=1${forceRefresh ? '&forceRefresh=1' : ''}`;
+    const firstController = new AbortController();
+    const firstTimeout = setTimeout(() => firstController.abort(), 90000);
+    let firstPageText = "";
+    let totalPages = 1;
+    let fetchedAt = Date.now();
+
+    try {
+      const res0 = await fetch(`${base}&page=0`, {
+        signal: firstController.signal,
+        cache: forceRefresh ? "no-store" : "default",
+      });
+      if (!res0.ok) {
+        const err: any = new Error(`Google Sheet paged fetch failed with status ${res0.status}`);
+        err.status = res0.status;
+        throw err;
+      }
+      const fetchedAtHeader = res0.headers.get("X-Sheet-Fetched-At");
+      if (fetchedAtHeader) fetchedAt = parseInt(fetchedAtHeader, 10) || fetchedAt;
+      totalPages = Math.max(1, parseInt(res0.headers.get("X-Total-Pages") || "1", 10) || 1);
+      firstPageText = await res0.text();
+    } finally {
+      clearTimeout(firstTimeout);
+    }
+
+    if (!firstPageText || firstPageText.charCodeAt(0) === 0x1f || firstPageText.startsWith("\uFFFD") || firstPageText.trimStart().startsWith("<")) {
+      throw new Error("Received invalid or binary response instead of CSV");
+    }
+
+    if (totalPages === 1) {
+      const rows = await parseCsvAsync(firstPageText);
+      return { rows, csvText: firstPageText, etag: "", fetchedAt, notModified: false };
+    }
+
+    const pageTexts = await Promise.all(
+      Array.from({ length: totalPages - 1 }, async (_, idx) => {
+        const pageNum = idx + 1;
+        const c = new AbortController();
+        const t = setTimeout(() => c.abort(), 90000);
+        try {
+          const r = await fetch(`${base}&page=${pageNum}`, {
+            signal: c.signal,
+            cache: forceRefresh ? "no-store" : "default",
+          });
+          if (!r.ok) {
+            const err: any = new Error(`Google Sheet page ${pageNum} failed with status ${r.status}`);
+            err.status = r.status;
+            throw err;
+          }
+          return await r.text();
+        } finally {
+          clearTimeout(t);
+        }
+      })
+    );
+
+    const parsedPages = await Promise.all([
+      parseCsvAsync(firstPageText),
+      ...pageTexts.map((txt) => parseCsvAsync(txt)),
+    ]);
+
+    const combinedRows: any[][] = [];
+    if (parsedPages[0] && parsedPages[0].length > 0) {
+      combinedRows.push(...parsedPages[0]);
+    }
+    for (let p = 1; p < parsedPages.length; p++) {
+      const pageRows = parsedPages[p];
+      if (pageRows && pageRows.length > 1) {
+        combinedRows.push(...pageRows.slice(1));
+      }
+    }
+
+    return { rows: combinedRows, etag: "", fetchedAt, notModified: false };
+  }
+
+  private static async fetchSheetDataRaw(
+    sheetName: string,
+    options?: { forceRefresh?: boolean; existingEtag?: string; existingRows?: any[][] | null }
+  ): Promise<{ rows: any[][]; csvText?: string; etag: string; fetchedAt: number; notModified?: boolean }> {
+    const forceRefresh = Boolean(options?.forceRefresh);
+    const cacheKey = `${sheetName}:${forceRefresh ? 'force' : 'normal'}`;
+    const existing = this.inFlightSheetPromises.get(cacheKey);
     if (existing) return existing;
 
     const task = (async () => {
-      const baseUrl = `/api/sheets?sheetName=${encodeURIComponent(sheetName)}&paged=1`;
+      const url = `/api/sheets?sheetName=${encodeURIComponent(sheetName)}${forceRefresh ? '&forceRefresh=1' : ''}`;
       let lastError: any = null;
 
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
-          const firstPage = await this.parseCsvPage(`${baseUrl}&page=0`);
-          if (firstPage.totalPages <= 1) {
-            return firstPage.rows;
-          }
-          const remainingIndices = Array.from({ length: firstPage.totalPages - 1 }, (_, i) => i + 1);
-          const remainingPages = await Promise.all(
-            remainingIndices.map(p => this.parseCsvPage(`${baseUrl}&page=${p}`))
-          );
-          const combined = [...firstPage.rows];
-          for (const page of remainingPages) {
-            if (page.rows.length > 1) {
-              combined.push(...page.rows.slice(1));
-            }
-          }
-          return combined;
+          return await this.fetchSheetCsvUnpaged(url, options?.existingEtag, options?.existingRows, forceRefresh);
         } catch (err: any) {
           lastError = err instanceof Error ? err : new Error(String(err));
-          // Never immediately retry a 429 rate-limit or 504 upstream timeout
-          if (err?.status === 429 || err?.status === 504) {
+          // Never immediately retry a 429 rate-limit, 504 upstream timeout, or client abort
+          if (err?.status === 429 || err?.status === 504 || err?.name === 'AbortError') {
             throw lastError;
           }
-          if (attempt < 2) {
-            await new Promise(resolve => setTimeout(resolve, 1200));
+          // If unpaged failed (e.g. >32MB Cloud Run proxy limit on PO), fall back to parallel paged chunks immediately
+          if (attempt === 1) {
+            try {
+              return await this.fetchSheetCsvPagedFallback(sheetName, forceRefresh);
+            } catch (pagedErr: any) {
+              lastError = pagedErr instanceof Error ? pagedErr : lastError;
+              await new Promise(resolve => setTimeout(resolve, 1200));
+            }
           }
         }
       }
 
       throw lastError || new Error("Google Sheet fetch via proxy failed");
     })().finally(() => {
-      this.inFlightSheetPromises.delete(sheetName);
+      this.inFlightSheetPromises.delete(cacheKey);
     });
 
-    this.inFlightSheetPromises.set(sheetName, task);
+    this.inFlightSheetPromises.set(cacheKey, task);
     return task;
   }
 
   /**
-   * Helper to clean up and unify ULP Names
+   * Helper to clean up and unify ULP Names (memoized)
    */
   public static cleanUlpName(ulp: string): string {
-    const u = String(ulp || "").toUpperCase()
+    const key = String(ulp || "");
+    const cached = cleanUlpMemo.get(key);
+    if (cached !== undefined) return cached;
+
+    const u = key.toUpperCase()
       .replace(/^POSKO ULP\s+/i, "")
       .replace(/^ULP\s+/i, "")
       .replace(/^POSKO\s+/i, "")
       .trim();
-    if (u.includes("PADANG") && u.includes("PANJANG")) return "PADANG PANJANG";
-    if (u.includes("KOTO") && u.includes("TUO")) return "KOTO TUO";
-    if (u.includes("LUBUK") && u.includes("SIKAPING")) return "LUBUK SIKAPING";
-    if (u.includes("LUBUK") && u.includes("BASUNG")) return "LUBUK BASUNG";
-    if (u.includes("SIMPANG") && u.includes("EMPAT")) return "SIMPANG EMPAT";
-    return u || "LAIN-LAIN";
+    let result = u || "LAIN-LAIN";
+    if (u.includes("PADANG") && u.includes("PANJANG")) result = "PADANG PANJANG";
+    else if (u.includes("KOTO") && u.includes("TUO")) result = "KOTO TUO";
+    else if (u.includes("LUBUK") && u.includes("SIKAPING")) result = "LUBUK SIKAPING";
+    else if (u.includes("LUBUK") && u.includes("BASUNG")) result = "LUBUK BASUNG";
+    else if (u.includes("SIMPANG") && u.includes("EMPAT")) result = "SIMPANG EMPAT";
+
+    if (cleanUlpMemo.size > 2000) {
+      cleanUlpMemo.clear();
+    }
+    cleanUlpMemo.set(key, result);
+    return result;
   }
 
   /**
@@ -298,45 +724,55 @@ export class GoogleSheetsService {
    * Validates if a row has matched POSKO and Nama Regu combinations exactly as requested by user
    */
   public static isValidCctvRow(posko: string, regu: string): boolean {
-    const p = String(posko || "").toUpperCase().trim();
-    const r = String(regu || "").toUpperCase().trim();
+    const pRaw = posko == null ? "" : String(posko);
+    const rRaw = regu == null ? "" : String(regu);
+    const memoKey = `${pRaw}\0${rRaw}`;
+    const memoHit = validCctvPairMemo.get(memoKey);
+    if (memoHit !== undefined) return memoHit;
 
+    const p = pRaw.toUpperCase().trim();
+    const r = rRaw.toUpperCase().trim();
+
+    let result = false;
     // Direct exact matches of requested criteria (case-insensitive)
-    if (p === "POSKO ULP BUKITTINGGI" && r === "BUKITTINGGI") return true;
-    if (p === "POSKO ULP PADANG PANJANG" && r === "PADANGPANJANG") return true;
-    if (p === "POSKO ULP LUBUK SIKAPING" && r === "LUBUK SIKAPING") return true;
-    if (p === "POSKO ULP LUBUK BASUNG" && r === "LUBUK BASUNG") return true;
-    if (p === "POSKO ULP SIMPANG EMPAT" && r === "SIMPANG EMPAT") return true;
-    if (p === "POSKO ULP BASO" && r === "BASO") return true;
-    if (p === "POSKO ULP KOTO TUO" && r === "KOTOTUO") return true;
+    if (
+      (p === "POSKO ULP BUKITTINGGI" && r === "BUKITTINGGI") ||
+      (p === "POSKO ULP PADANG PANJANG" && r === "PADANGPANJANG") ||
+      (p === "POSKO ULP LUBUK SIKAPING" && r === "LUBUK SIKAPING") ||
+      (p === "POSKO ULP LUBUK BASUNG" && r === "LUBUK BASUNG") ||
+      (p === "POSKO ULP SIMPANG EMPAT" && r === "SIMPANG EMPAT") ||
+      (p === "POSKO ULP BASO" && r === "BASO") ||
+      (p === "POSKO ULP KOTO TUO" && r === "KOTOTUO")
+    ) {
+      result = true;
+    } else {
+      // Normalization fallback for slight spelling variants
+      const pClean = p.replace(/^POSKO\s+ULP\s+/i, "").replace(/^ULP\s+/i, "").replace(/^POSKO\s+/i, "").trim();
+      const rClean = r.replace(/\s+/g, "");
 
-    // Normalization fallback for slight spelling variants
-    const pClean = p.replace(/^POSKO\s+ULP\s+/i, "").replace(/^ULP\s+/i, "").replace(/^POSKO\s+/i, "").trim();
-    const rClean = r.replace(/\s+/g, "");
+      const allowedPairs: { [key: string]: string } = {
+        "BUKITTINGGI": "BUKITTINGGI",
+        "BUKITTIINGGI": "BUKITTINGGI",
+        "PADANG PANJANG": "PADANGPANJANG",
+        "LUBUK SIKAPING": "LUBUKSIKAPING",
+        "LUBUK BASUNG": "LUBUKBASUNG",
+        "SIMPANG EMPAT": "SIMPANGEMPAT",
+        "BASO": "BASO",
+        "KOTO TUO": "KOTOTUO",
+        "KOTOTUO": "KOTOTUO"
+      };
 
-    const allowedPairs: { [key: string]: string } = {
-      "BUKITTINGGI": "BUKITTINGGI",
-      "BUKITTIINGGI": "BUKITTINGGI",
-      "PADANG PANJANG": "PADANGPANJANG",
-      "LUBUK SIKAPING": "LUBUKSIKAPING",
-      "LUBUK BASUNG": "LUBUKBASUNG",
-      "SIMPANG EMPAT": "SIMPANGEMPAT",
-      "BASO": "BASO",
-      "KOTO TUO": "KOTOTUO",
-      "KOTOTUO": "KOTOTUO"
-    };
-
-    const targetRegu = allowedPairs[pClean];
-    if (targetRegu) {
-      return rClean === targetRegu;
+      const targetRegu = allowedPairs[pClean];
+      if (targetRegu) {
+        result = rClean === targetRegu;
+      } else if (pClean && rClean && pClean.replace(/\s+/g, "") === rClean) {
+        result = true;
+      }
     }
 
-    // Fallback comparison if they match when clean
-    if (pClean && rClean && pClean.replace(/\s+/g, "") === rClean) {
-      return true;
-    }
-
-    return false;
+    if (validCctvPairMemo.size > 1000) validCctvPairMemo.clear();
+    validCctvPairMemo.set(memoKey, result);
+    return result;
   }
 
   /**
@@ -409,10 +845,29 @@ export class GoogleSheetsService {
     reguRows?: any[][],
     petugasRows?: any[][]
   ): DashboardData {
+    const cacheKey = `${startDateStr}|${endDateStr}|${selectedUlp}`;
+    for (let i = 0; i < compiledResultCache.length; i++) {
+      const c = compiledResultCache[i];
+      if (
+        c.key === cacheKey &&
+        c.woRows === woRows &&
+        c.poRows === poRows &&
+        c.anomaliRows === anomaliRows &&
+        c.vccRows === vccRows &&
+        c.reguRows === reguRows &&
+        c.petugasRows === petugasRows
+      ) {
+        return c.data;
+      }
+    }
+
     const woHeaders = woRows[0] || [];
     const findIndex = (headers: string[], targets: string[], fallback: number) => {
-      for (const t of targets) {
-        const idx = headers.findIndex(h => String(h || "").replace(/^\uFEFF/, "").trim().toLowerCase() === t.toLowerCase());
+      if (!headers || headers.length === 0) return fallback;
+      const lowerHeaders = headers.map(h => String(h || "").replace(/^\uFEFF/, "").trim().toLowerCase());
+      for (let tIdx = 0; tIdx < targets.length; tIdx++) {
+        const targetLower = targets[tIdx].toLowerCase();
+        const idx = lowerHeaders.indexOf(targetLower);
         if (idx !== -1) return idx;
       }
       return fallback;
@@ -425,15 +880,16 @@ export class GoogleSheetsService {
     const reguIdToNameMap = new Map<string, string>();
     const reguNormToNameMap = new Map<string, string>();
     if (reguRows && reguRows.length > 1) {
-      reguRows.slice(1).forEach(r => {
-        if (!r) return;
+      for (let i = 1; i < reguRows.length; i++) {
+        const r = reguRows[i];
+        if (!r) continue;
         const id = String(r[reguIdIdx] || "").trim().toUpperCase();
         const nm = String(r[reguNameIdx] || "").replace(/\s+/g, " ").trim().toUpperCase();
         if (id && nm) {
           reguIdToNameMap.set(id, nm);
           reguNormToNameMap.set(nm.replace(/[^A-Z0-9]/g, ""), nm);
         }
-      });
+      }
     }
 
     const petugasHeaders = (petugasRows && petugasRows[0]) || [];
@@ -443,8 +899,9 @@ export class GoogleSheetsService {
     const petugasCompactToReguMap = new Map<string, string>();
     const petugasAlphaNumToReguMap = new Map<string, string>();
     if (petugasRows && petugasRows.length > 1) {
-      petugasRows.slice(1).forEach(r => {
-        if (!r) return;
+      for (let i = 1; i < petugasRows.length; i++) {
+        const r = petugasRows[i];
+        if (!r) continue;
         const pName = String(r[petNameIdx] || "").replace(/\s+/g, " ").trim().toUpperCase();
         const rId = String(r[petReguIdIdx] || "").trim().toUpperCase();
         if (pName && rId) {
@@ -455,15 +912,10 @@ export class GoogleSheetsService {
             petugasAlphaNumToReguMap.set(pName.replace(/[^A-Z0-9]/g, ""), resolvedRegu);
           }
         }
-      });
+      }
     }
 
-    const normalizeRowRegu = (rawRegu: any): string => {
-      const clean = String(rawRegu || "").replace(/\s+/g, " ").trim().toUpperCase();
-      if (!clean || clean === "-") return "";
-      return clean;
-    };
-
+    const officerReguMemo = new Map<string, string>();
     const resolveOfficerFromPetugas = (officerName: string): string => {
       const norm = String(officerName || "").replace(/\s+/g, " ").trim().toUpperCase();
       if (!norm) return "-";
@@ -477,9 +929,15 @@ export class GoogleSheetsService {
     };
 
     const resolveOfficerRegu = (officerName: string, rowReguRaw?: any): string => {
-      const rowRegu = normalizeRowRegu(rowReguRaw);
-      if (rowRegu) return rowRegu;
-      return resolveOfficerFromPetugas(officerName);
+      const reguRawStr = rowReguRaw == null ? "" : String(rowReguRaw);
+      const memoKey = `${officerName}\0${reguRawStr}`;
+      const hit = officerReguMemo.get(memoKey);
+      if (hit !== undefined) return hit;
+
+      const clean = reguRawStr.replace(/\s+/g, " ").trim().toUpperCase();
+      const resolved = (clean && clean !== "-") ? clean : resolveOfficerFromPetugas(officerName);
+      if (officerReguMemo.size < 5000) officerReguMemo.set(memoKey, resolved);
+      return resolved;
     };
 
     // Resilient Indices Finder
@@ -501,6 +959,7 @@ export class GoogleSheetsService {
     };
 
     const poHeaders = poRows[0] || [];
+    const poTglIdx = findIndex(poHeaders, ["TGL", "Tgl Catat", "Tanggal PO"], 25);
     const poIndices = {
       name: findIndex(poHeaders, ["Personil Yantek", "Personil", "Nama Petugas", "Petugas"], 10),
       ulp: findIndex(poHeaders, ["Posko", "Unit", "ULP"], 3),
@@ -509,184 +968,319 @@ export class GoogleSheetsService {
       noTugas: findIndex(poHeaders, ["No Tugas", "No. Tugas", "Nomor Tugas", "No Referensi"], 4)
     };
 
-    const startObj = startDateStr ? new Date(startDateStr + "T00:00:00") : null;
-    const endObj = endDateStr ? new Date(endDateStr + "T23:59:59") : null;
+    const startMs = startDateStr ? new Date(startDateStr + "T00:00:00").getTime() : null;
+    const endMs = endDateStr ? new Date(endDateStr + "T23:59:59").getTime() : null;
 
-    // Filters WO rows by active date
-    const rawFilteredWoRows = woRows.slice(1).filter(row => {
-      if (!row || row.length === 0) return false;
-      const tglStr = String(row[woIndices.tglLapor] || "").trim();
-      const rowDate = this.parseDate(tglStr);
-      if (!rowDate) return true;
-      if (startObj && rowDate < startObj) return false;
-      if (endObj && rowDate > endObj) return false;
-      return true;
-    });
-
-    // Apply strict POSKO & Nama Regu criteria check for WO rows
-    const dataWoRows = rawFilteredWoRows.filter(row => {
-      const poskoVal = woIndices.ulp !== -1 && woIndices.ulp < row.length ? String(row[woIndices.ulp]) : "";
+    // Pre-index WO timestamps + invariant row bitflags once per sheet reference
+    const woKey = `${woIndices.tglLapor}:${woIndices.ulp}:${woIndices.regu}:${woIndices.name}:${woIndices.cctv}`;
+    let woPre = rowPreindexWeakCache.get(woRows);
+    if (!woPre || woPre.key !== woKey) {
+      const timestamps = new Float64Array(woRows.length);
+      const flags = new Uint8Array(woRows.length);
       const reguIndex = woIndices.regu;
-      if (reguIndex === -1 || reguIndex >= row.length) {
-        return true; // Bypass for short mock datasets
+      const ulpIndex = woIndices.ulp;
+      const nameIndex = woIndices.name;
+      const cctvIndex = woIndices.cctv;
+      const tglIndex = woIndices.tglLapor;
+
+      for (let i = 1; i < woRows.length; i++) {
+        const row = woRows[i];
+        if (!row || row.length === 0) {
+          timestamps[i] = NaN;
+          continue;
+        }
+        const d = this.parseDate(String(row[tglIndex] || "").trim());
+        timestamps[i] = d ? d.getTime() : NaN;
+
+        let f = 0;
+        const poskoVal = ulpIndex !== -1 && ulpIndex < row.length ? String(row[ulpIndex]) : "";
+        if (reguIndex === -1 || reguIndex >= row.length || GoogleSheetsService.isValidCctvRow(poskoVal, String(row[reguIndex]))) {
+          f |= 1;
+        }
+        const hasName = nameIndex !== -1 && nameIndex < row.length && String(row[nameIndex] || "").trim() !== "";
+        const hasRegu = reguIndex !== -1 && reguIndex < row.length && String(row[reguIndex] || "").trim() !== "";
+        if (hasName || hasRegu) {
+          f |= 2;
+        }
+        if (fastCheckCctv(row[cctvIndex])) {
+          f |= 4;
+        }
+        flags[i] = f;
       }
-      const reguVal = String(row[reguIndex]);
-      return GoogleSheetsService.isValidCctvRow(poskoVal, reguVal);
-    });
+      woPre = { key: woKey, timestamps, flags };
+      rowPreindexWeakCache.set(woRows, woPre);
+    }
 
-    // Filters PO rows by active date
-    const rawFilteredPoRows = poRows.slice(1).filter(row => {
-      if (!row || row.length === 0) return false;
-      const tglIdx = findIndex(poHeaders, ["TGL", "Tgl Catat", "Tanggal PO"], 25);
-      const tglStr = String(row[tglIdx] || "").trim();
-      const rowDate = this.parseDate(tglStr);
-      if (!rowDate) return true;
-      if (startObj && rowDate < startObj) return false;
-      if (endObj && rowDate > endObj) return false;
-      return true;
-    });
-
-    // Apply strict POSKO & Nama Regu criteria check for PO rows
-    const dataPoRows = rawFilteredPoRows.filter(row => {
-      const poskoVal = poIndices.ulp !== -1 && poIndices.ulp < row.length ? String(row[poIndices.ulp]) : "";
+    // Pre-index PO timestamps + invariant row bitflags once per sheet reference
+    const poKey = `${poTglIdx}:${poIndices.ulp}:${poIndices.regu}:${poIndices.name}:${poIndices.cctv}`;
+    let poPre = rowPreindexWeakCache.get(poRows);
+    if (!poPre || poPre.key !== poKey) {
+      const timestamps = new Float64Array(poRows.length);
+      const flags = new Uint8Array(poRows.length);
       const reguIndex = poIndices.regu;
-      if (reguIndex === -1 || reguIndex >= row.length) {
-        return true; // Bypass for short mock datasets
+      const ulpIndex = poIndices.ulp;
+      const nameIndex = poIndices.name;
+      const cctvIndex = poIndices.cctv;
+
+      for (let i = 1; i < poRows.length; i++) {
+        const row = poRows[i];
+        if (!row || row.length === 0) {
+          timestamps[i] = NaN;
+          continue;
+        }
+        const d = this.parseDate(String(row[poTglIdx] || "").trim());
+        timestamps[i] = d ? d.getTime() : NaN;
+
+        let f = 0;
+        const poskoVal = ulpIndex !== -1 && ulpIndex < row.length ? String(row[ulpIndex]) : "";
+        if (reguIndex === -1 || reguIndex >= row.length || GoogleSheetsService.isValidCctvRow(poskoVal, String(row[reguIndex]))) {
+          f |= 1;
+        }
+        const hasName = nameIndex !== -1 && nameIndex < row.length && String(row[nameIndex] || "").trim() !== "";
+        const hasRegu = reguIndex !== -1 && reguIndex < row.length && String(row[reguIndex] || "").trim() !== "";
+        if (hasName || hasRegu) {
+          f |= 2;
+        }
+        if (fastCheckCctv(row[cctvIndex])) {
+          f |= 4;
+        }
+        flags[i] = f;
       }
-      const reguVal = String(row[reguIndex]);
-      return GoogleSheetsService.isValidCctvRow(poskoVal, reguVal);
-    });
+      poPre = { key: poKey, timestamps, flags };
+      rowPreindexWeakCache.set(poRows, poPre);
+    }
 
-    // CCTV Verification Helper
-    const checkCctv = (val: string): boolean => {
-      const s = String(val || "").toUpperCase();
-      if (!s || s === "-" || s.includes("TIDAK")) return false;
-      return s.includes("CCTV") || s.includes("PAKAI") || s.includes("YA") || s.includes("VIDEO") || s.includes("FOTO") || s.includes("ADA");
-    };
+    // Single pass WO filtering + deduplication tracking (zero temporary 1-element row wrapper arrays)
+    const woTimestamps = woPre.timestamps;
+    const woFlags = woPre.flags;
+    const dataWoRows: any[][] = [];
+    const allFilteredWoRows: any[][] = [];
+    const woGroupMap = new Map<string, { firstRow: any[]; hasCctv: boolean }>();
+    const allWoGroupMap = new Map<string, { firstRow: any[]; hasCctv: boolean }>();
+    let latestWoDateMs = -1;
+    let latestCctvDateMs = -1;
+    let rawTotalWoCctv = 0;
+    let dataWoIdx = 0;
+    let allWoIdx = 0;
 
-    // --- Deduplication Preprocessing ---
-    // Deduplicate WO rows by No Laporan
-    const woGroupMap = new Map<string, any[]>();
-    dataWoRows.forEach((row, idx) => {
+    for (let i = 1; i < woRows.length; i++) {
+      const row = woRows[i];
+      if (!row || row.length === 0) continue;
+      const ts = woTimestamps[i];
+      if (!Number.isNaN(ts)) {
+        if (startMs !== null && ts < startMs) continue;
+        if (endMs !== null && ts > endMs) continue;
+      }
+      const f = woFlags[i];
+      const isCctv = (f & 4) !== 0;
       const rawNoLapo = String(row[woIndices.noLaporan] || "").trim();
-      const key = rawNoLapo ? rawNoLapo.toUpperCase() : `EMPTY_WO_${idx}`;
-      if (!woGroupMap.has(key)) {
-        woGroupMap.set(key, []);
+      const noLapoUpper = rawNoLapo ? rawNoLapo.toUpperCase() : "";
+
+      if ((f & 1) !== 0) {
+        dataWoRows.push(row);
+        const key = noLapoUpper || `EMPTY_WO_${dataWoIdx}`;
+        const existing = woGroupMap.get(key);
+        if (!existing) {
+          woGroupMap.set(key, { firstRow: row, hasCctv: isCctv });
+        } else if (isCctv) {
+          existing.hasCctv = true;
+        }
+        dataWoIdx++;
       }
-      woGroupMap.get(key)!.push(row);
-    });
+
+      if ((f & 2) !== 0) {
+        allFilteredWoRows.push(row);
+        if (isCctv) rawTotalWoCctv++;
+        if (!Number.isNaN(ts)) {
+          if (ts > latestWoDateMs) latestWoDateMs = ts;
+          if (isCctv && ts > latestCctvDateMs) latestCctvDateMs = ts;
+        }
+        const key = noLapoUpper || `EMPTY_ALL_WO_${allWoIdx}`;
+        const existing = allWoGroupMap.get(key);
+        if (!existing) {
+          allWoGroupMap.set(key, { firstRow: row, hasCctv: isCctv });
+        } else if (isCctv) {
+          existing.hasCctv = true;
+        }
+        allWoIdx++;
+      }
+    }
+
+    // Single pass PO filtering + deduplication tracking
+    const poTimestamps = poPre.timestamps;
+    const poFlags = poPre.flags;
+    const dataPoRows: any[][] = [];
+    const allFilteredPoRows: any[][] = [];
+    const poGroupMap = new Map<string, { firstRow: any[]; hasCctv: boolean }>();
+    const allPoGroupMap = new Map<string, { firstRow: any[]; hasCctv: boolean }>();
+    let latestPoDateMs = -1;
+    let rawTotalPoCctv = 0;
+    let dataPoIdx = 0;
+    let allPoIdx = 0;
+
+    for (let i = 1; i < poRows.length; i++) {
+      const row = poRows[i];
+      if (!row || row.length === 0) continue;
+      const ts = poTimestamps[i];
+      if (!Number.isNaN(ts)) {
+        if (startMs !== null && ts < startMs) continue;
+        if (endMs !== null && ts > endMs) continue;
+      }
+      const f = poFlags[i];
+      const isCctv = (f & 4) !== 0;
+      const rawNoTugas = String(row[poIndices.noTugas] || "").trim();
+      const noTugasUpper = rawNoTugas ? rawNoTugas.toUpperCase() : "";
+
+      if ((f & 1) !== 0) {
+        dataPoRows.push(row);
+        const key = noTugasUpper || `EMPTY_PO_${dataPoIdx}`;
+        const existing = poGroupMap.get(key);
+        if (!existing) {
+          poGroupMap.set(key, { firstRow: row, hasCctv: isCctv });
+        } else if (isCctv) {
+          existing.hasCctv = true;
+        }
+        dataPoIdx++;
+      }
+
+      if ((f & 2) !== 0) {
+        allFilteredPoRows.push(row);
+        if (isCctv) rawTotalPoCctv++;
+        if (!Number.isNaN(ts)) {
+          if (ts > latestPoDateMs) latestPoDateMs = ts;
+          if (isCctv && ts > latestCctvDateMs) latestCctvDateMs = ts;
+        }
+        const key = noTugasUpper || `EMPTY_ALL_PO_${allPoIdx}`;
+        const existing = allPoGroupMap.get(key);
+        if (!existing) {
+          allPoGroupMap.set(key, { firstRow: row, hasCctv: isCctv });
+        } else if (isCctv) {
+          existing.hasCctv = true;
+        }
+        allPoIdx++;
+      }
+    }
 
     const distinctWoRows: any[][] = [];
-    woGroupMap.forEach((rows) => {
-      const hasCctv = rows.some(r => checkCctv(r[woIndices.cctv]));
-      const representative = [...rows[0]];
+    woGroupMap.forEach(({ firstRow, hasCctv }) => {
+      const representative = [...firstRow];
       representative[woIndices.cctv] = hasCctv ? "CCTV YA" : "TIDAK";
       distinctWoRows.push(representative);
     });
 
-    // Deduplicate PO rows by No Tugas
-    const poGroupMap = new Map<string, any[]>();
-    dataPoRows.forEach((row, idx) => {
-      const rawNoTugas = String(row[poIndices.noTugas] || "").trim();
-      const key = rawNoTugas ? rawNoTugas.toUpperCase() : `EMPTY_PO_${idx}`;
-      if (!poGroupMap.has(key)) {
-        poGroupMap.set(key, []);
-      }
-      poGroupMap.get(key)!.push(row);
-    });
-
     const distinctPoRows: any[][] = [];
-    poGroupMap.forEach((rows) => {
-      const hasCctv = rows.some(r => checkCctv(r[poIndices.cctv]));
-      const representative = [...rows[0]];
+    poGroupMap.forEach(({ firstRow, hasCctv }) => {
+      const representative = [...firstRow];
       representative[poIndices.cctv] = hasCctv ? "YA" : "TIDAK";
       distinctPoRows.push(representative);
     });
 
-    // Non-empty date-filtered WO/PO rows for Officer & Regu performance and UP3 totals (includes ALL Regus matching active date)
-    const allFilteredWoRows = rawFilteredWoRows.filter(row => {
-      const hasName = woIndices.name !== -1 && woIndices.name < row.length && String(row[woIndices.name] || "").trim() !== "";
-      const hasRegu = woIndices.regu !== -1 && woIndices.regu < row.length && String(row[woIndices.regu] || "").trim() !== "";
-      return hasName || hasRegu;
-    });
-
-    const allFilteredPoRows = rawFilteredPoRows.filter(row => {
-      const hasName = poIndices.name !== -1 && poIndices.name < row.length && String(row[poIndices.name] || "").trim() !== "";
-      const hasRegu = poIndices.regu !== -1 && poIndices.regu < row.length && String(row[poIndices.regu] || "").trim() !== "";
-      return hasName || hasRegu;
-    });
-
-    // Deduplicate ALL active-date WO rows by No Laporan for TOTAL WO UP3 card
-    const allWoGroupMap = new Map<string, any[]>();
-    allFilteredWoRows.forEach((row, idx) => {
-      const rawNoLapo = String(row[woIndices.noLaporan] || "").trim();
-      const key = rawNoLapo ? rawNoLapo.toUpperCase() : `EMPTY_ALL_WO_${idx}`;
-      if (!allWoGroupMap.has(key)) {
-        allWoGroupMap.set(key, []);
-      }
-      allWoGroupMap.get(key)!.push(row);
-    });
     const distinctAllWoRows: any[][] = [];
-    allWoGroupMap.forEach((rows) => {
-      const hasCctv = rows.some(r => checkCctv(r[woIndices.cctv]));
-      const representative = [...rows[0]];
+    let totalValid = 0;
+    allWoGroupMap.forEach(({ firstRow, hasCctv }) => {
+      const representative = [...firstRow];
       representative[woIndices.cctv] = hasCctv ? "CCTV YA" : "TIDAK";
       distinctAllWoRows.push(representative);
+      if (hasCctv) totalValid++;
     });
 
-    // Deduplicate ALL active-date PO rows by No Tugas for TOTAL PO UP3 card
-    const allPoGroupMap = new Map<string, any[]>();
-    allFilteredPoRows.forEach((row, idx) => {
-      const rawNoTugas = String(row[poIndices.noTugas] || "").trim();
-      const key = rawNoTugas ? rawNoTugas.toUpperCase() : `EMPTY_ALL_PO_${idx}`;
-      if (!allPoGroupMap.has(key)) {
-        allPoGroupMap.set(key, []);
-      }
-      allPoGroupMap.get(key)!.push(row);
-    });
     const distinctAllPoRows: any[][] = [];
-    allPoGroupMap.forEach((rows) => {
-      const hasCctv = rows.some(r => checkCctv(r[poIndices.cctv]));
-      const representative = [...rows[0]];
+    let totalPoCctv = 0;
+    allPoGroupMap.forEach(({ firstRow, hasCctv }) => {
+      const representative = [...firstRow];
       representative[poIndices.cctv] = hasCctv ? "CCTV YA" : "TIDAK";
       distinctAllPoRows.push(representative);
+      if (hasCctv) totalPoCctv++;
     });
 
-    // Grouping & calculations for OFFICER PERFORMANCE (Kinerja Petugas) - ALL REGUS FROM WO/PO NAMA REGU
+    // Grouping & calculations for OFFICER PERFORMANCE + REGU PERFORMANCE in single loop per sheet
     const officerMap: { [name: string]: { ulp: string; regu: string; woTotal: number; woCctv: number; poTotal: number; poCctv: number } } = {};
+    const reguPerfMap: { [reguName: string]: { ulp: string; woTotal: number; woCctv: number; poTotal: number; poCctv: number } } = {};
+    const woReguJobMap = new Map<string, { regu: string; ulp: string; hasCctv: boolean }>();
 
-    allFilteredWoRows.forEach(row => {
+    for (let idx = 0; idx < allFilteredWoRows.length; idx++) {
+      const row = allFilteredWoRows[idx];
       const name = String(row[woIndices.name] || "").replace(/\s+/g, " ").trim();
-      if (!name) return;
-      const cleanUlp = this.cleanUlpName(row[woIndices.ulp]);
       const rowRegu = woIndices.regu !== -1 && woIndices.regu < row.length ? row[woIndices.regu] : undefined;
+      const cleanUlp = this.cleanUlpName(row[woIndices.ulp]);
       const regu = resolveOfficerRegu(name, rowRegu);
-      const isCctv = checkCctv(row[woIndices.cctv]);
+      const isCctv = fastCheckCctv(row[woIndices.cctv]);
 
-      if (!officerMap[name]) {
-        officerMap[name] = { ulp: cleanUlp, regu, woTotal: 0, woCctv: 0, poTotal: 0, poCctv: 0 };
-      } else if (officerMap[name].regu === "-" && regu !== "-") {
-        officerMap[name].regu = regu;
+      if (name) {
+        let entry = officerMap[name];
+        if (!entry) {
+          entry = { ulp: cleanUlp, regu, woTotal: 0, woCctv: 0, poTotal: 0, poCctv: 0 };
+          officerMap[name] = entry;
+        } else if (entry.regu === "-" && regu !== "-") {
+          entry.regu = regu;
+        }
+        entry.woTotal++;
+        if (isCctv) entry.woCctv++;
       }
-      officerMap[name].woTotal++;
-      if (isCctv) officerMap[name].woCctv++;
+
+      if (regu && regu !== "-") {
+        const rawNoLapo = String(row[woIndices.noLaporan] || "").trim();
+        const jobKey = `${rawNoLapo ? rawNoLapo.toUpperCase() : `EMPTY_WO_${idx}`}__${regu}`;
+        const existing = woReguJobMap.get(jobKey);
+        if (!existing) {
+          woReguJobMap.set(jobKey, { regu, ulp: cleanUlp, hasCctv: isCctv });
+        } else if (isCctv) {
+          existing.hasCctv = true;
+        }
+      }
+    }
+
+    woReguJobMap.forEach(({ regu, ulp, hasCctv }) => {
+      let entry = reguPerfMap[regu];
+      if (!entry) {
+        entry = { ulp, woTotal: 0, woCctv: 0, poTotal: 0, poCctv: 0 };
+        reguPerfMap[regu] = entry;
+      }
+      entry.woTotal++;
+      if (hasCctv) entry.woCctv++;
     });
 
-    allFilteredPoRows.forEach(row => {
+    const poReguJobMap = new Map<string, { regu: string; ulp: string; hasCctv: boolean }>();
+    for (let idx = 0; idx < allFilteredPoRows.length; idx++) {
+      const row = allFilteredPoRows[idx];
       const name = String(row[poIndices.name] || "").replace(/\s+/g, " ").trim();
-      if (!name) return;
-      const cleanUlp = this.cleanUlpName(row[poIndices.ulp]);
       const rowRegu = poIndices.regu !== -1 && poIndices.regu < row.length ? row[poIndices.regu] : undefined;
+      const cleanUlp = this.cleanUlpName(row[poIndices.ulp]);
       const regu = resolveOfficerRegu(name, rowRegu);
-      const isCctv = checkCctv(row[poIndices.cctv]);
+      const isCctv = fastCheckCctv(row[poIndices.cctv]);
 
-      if (!officerMap[name]) {
-        officerMap[name] = { ulp: cleanUlp, regu, woTotal: 0, woCctv: 0, poTotal: 0, poCctv: 0 };
-      } else if (officerMap[name].regu === "-" && regu !== "-") {
-        officerMap[name].regu = regu;
+      if (name) {
+        let entry = officerMap[name];
+        if (!entry) {
+          entry = { ulp: cleanUlp, regu, woTotal: 0, woCctv: 0, poTotal: 0, poCctv: 0 };
+          officerMap[name] = entry;
+        } else if (entry.regu === "-" && regu !== "-") {
+          entry.regu = regu;
+        }
+        entry.poTotal++;
+        if (isCctv) entry.poCctv++;
       }
-      officerMap[name].poTotal++;
-      if (isCctv) officerMap[name].poCctv++;
+
+      if (regu && regu !== "-") {
+        const rawNoTugas = String(row[poIndices.noTugas] || "").trim();
+        const jobKey = `${rawNoTugas ? rawNoTugas.toUpperCase() : `EMPTY_PO_${idx}`}__${regu}`;
+        const existing = poReguJobMap.get(jobKey);
+        if (!existing) {
+          poReguJobMap.set(jobKey, { regu, ulp: cleanUlp, hasCctv: isCctv });
+        } else if (isCctv) {
+          existing.hasCctv = true;
+        }
+      }
+    }
+
+    poReguJobMap.forEach(({ regu, ulp, hasCctv }) => {
+      let entry = reguPerfMap[regu];
+      if (!entry) {
+        entry = { ulp, woTotal: 0, woCctv: 0, poTotal: 0, poCctv: 0 };
+        reguPerfMap[regu] = entry;
+      }
+      entry.poTotal++;
+      if (hasCctv) entry.poCctv++;
     });
 
     const officerPerformance: OfficerPerformance[] = Object.keys(officerMap).map(name => {
@@ -714,35 +1308,37 @@ export class GoogleSheetsService {
       ulpMap[ulp] = { woTotal: 0, woCctv: 0, poTotal: 0, poCctv: 0 };
     });
 
-    distinctAllWoRows.forEach(row => {
+    for (let i = 0; i < distinctAllWoRows.length; i++) {
+      const row = distinctAllWoRows[i];
       const rawPosko = woIndices.ulp !== -1 && woIndices.ulp < row.length ? String(row[woIndices.ulp] || "").trim() : "";
-      if (!rawPosko) return;
+      if (!rawPosko) continue;
       const cleanUlp = this.cleanUlpName(rawPosko);
       if (cleanUlp) {
         if (!ulpMap[cleanUlp]) {
           ulpMap[cleanUlp] = { woTotal: 0, woCctv: 0, poTotal: 0, poCctv: 0 };
         }
         ulpMap[cleanUlp].woTotal++;
-        if (checkCctv(row[woIndices.cctv])) {
+        if (fastCheckCctv(row[woIndices.cctv])) {
           ulpMap[cleanUlp].woCctv++;
         }
       }
-    });
+    }
 
-    distinctAllPoRows.forEach(row => {
+    for (let i = 0; i < distinctAllPoRows.length; i++) {
+      const row = distinctAllPoRows[i];
       const rawPosko = poIndices.ulp !== -1 && poIndices.ulp < row.length ? String(row[poIndices.ulp] || "").trim() : "";
-      if (!rawPosko) return;
+      if (!rawPosko) continue;
       const cleanUlp = this.cleanUlpName(rawPosko);
       if (cleanUlp) {
         if (!ulpMap[cleanUlp]) {
           ulpMap[cleanUlp] = { woTotal: 0, woCctv: 0, poTotal: 0, poCctv: 0 };
         }
         ulpMap[cleanUlp].poTotal++;
-        if (checkCctv(row[poIndices.cctv])) {
+        if (fastCheckCctv(row[poIndices.cctv])) {
           ulpMap[cleanUlp].poCctv++;
         }
       }
-    });
+    }
 
     const ulpPerformance: ULPPerformance[] = Object.keys(ulpMap).map(ulp => {
       const u = ulpMap[ulp];
@@ -762,58 +1358,6 @@ export class GoogleSheetsService {
         persenPo,
         persenPenggunaanCctv
       };
-    });
-
-    // Grouping & calculations for REGU PERFORMANCE using DISTINCT (JobId, Regu) across ALL Regus
-    const reguPerfMap: { [reguName: string]: { ulp: string; woTotal: number; woCctv: number; poTotal: number; poCctv: number } } = {};
-    const woReguJobMap = new Map<string, { regu: string; ulp: string; hasCctv: boolean }>();
-    allFilteredWoRows.forEach((row, idx) => {
-      const officerName = String(row[woIndices.name] || "").replace(/\s+/g, " ").trim();
-      const rowRegu = woIndices.regu !== -1 && woIndices.regu < row.length ? row[woIndices.regu] : undefined;
-      const regu = resolveOfficerRegu(officerName, rowRegu);
-      if (!regu || regu === "-") return;
-      const cleanUlp = this.cleanUlpName(row[woIndices.ulp]);
-      const rawNoLapo = String(row[woIndices.noLaporan] || "").trim();
-      const jobKey = `${rawNoLapo ? rawNoLapo.toUpperCase() : `EMPTY_WO_${idx}`}__${regu}`;
-      const isCctv = checkCctv(row[woIndices.cctv]);
-      const existing = woReguJobMap.get(jobKey);
-      if (!existing) {
-        woReguJobMap.set(jobKey, { regu, ulp: cleanUlp, hasCctv: isCctv });
-      } else if (isCctv) {
-        existing.hasCctv = true;
-      }
-    });
-    woReguJobMap.forEach(({ regu, ulp, hasCctv }) => {
-      if (!reguPerfMap[regu]) {
-        reguPerfMap[regu] = { ulp, woTotal: 0, woCctv: 0, poTotal: 0, poCctv: 0 };
-      }
-      reguPerfMap[regu].woTotal++;
-      if (hasCctv) reguPerfMap[regu].woCctv++;
-    });
-
-    const poReguJobMap = new Map<string, { regu: string; ulp: string; hasCctv: boolean }>();
-    allFilteredPoRows.forEach((row, idx) => {
-      const officerName = String(row[poIndices.name] || "").replace(/\s+/g, " ").trim();
-      const rowRegu = poIndices.regu !== -1 && poIndices.regu < row.length ? row[poIndices.regu] : undefined;
-      const regu = resolveOfficerRegu(officerName, rowRegu);
-      if (!regu || regu === "-") return;
-      const cleanUlp = this.cleanUlpName(row[poIndices.ulp]);
-      const rawNoTugas = String(row[poIndices.noTugas] || "").trim();
-      const jobKey = `${rawNoTugas ? rawNoTugas.toUpperCase() : `EMPTY_PO_${idx}`}__${regu}`;
-      const isCctv = checkCctv(row[poIndices.cctv]);
-      const existing = poReguJobMap.get(jobKey);
-      if (!existing) {
-        poReguJobMap.set(jobKey, { regu, ulp: cleanUlp, hasCctv: isCctv });
-      } else if (isCctv) {
-        existing.hasCctv = true;
-      }
-    });
-    poReguJobMap.forEach(({ regu, ulp, hasCctv }) => {
-      if (!reguPerfMap[regu]) {
-        reguPerfMap[regu] = { ulp, woTotal: 0, woCctv: 0, poTotal: 0, poCctv: 0 };
-      }
-      reguPerfMap[regu].poTotal++;
-      if (hasCctv) reguPerfMap[regu].poCctv++;
     });
 
     const reguPerformance: ReguPerformance[] = Object.keys(reguPerfMap).map(regu => {
@@ -885,99 +1429,72 @@ export class GoogleSheetsService {
     const foto1ColIdx = findIndex(anomaliHeaders, ["FOTO EVIDEN 1", "EVIDEN 1"], -1);
     const foto2ColIdx = findIndex(anomaliHeaders, ["FOTO EVIDEN 2", "EVIDEN 2"], -1);
 
-    const rawAnomRows = anomaliRows.slice(1).filter(row => {
-      if (!row || row.length === 0) return false;
+    // Pre-index ANOMALI timestamps + full anomali invariant stats once per sheet reference
+    const anomKey = `${anomManjiIdx}:${anomTglIdx}`;
+    let anomCacheEntry = anomaliInvariantWeakCache.get(anomaliRows);
+    if (!anomCacheEntry || anomCacheEntry.key !== anomKey) {
+      const timestamps = new Float64Array(anomaliRows.length);
+      let fullCount = 0;
+      let latestAnomMs = -1;
+      for (let i = 1; i < anomaliRows.length; i++) {
+        const row = anomaliRows[i];
+        if (!row || row.length === 0) {
+          timestamps[i] = NaN;
+          continue;
+        }
+        let tglStr = "";
+        if (anomManjiIdx < row.length) {
+          tglStr = String(row[anomManjiIdx] || "").trim();
+        }
+        if (!tglStr) {
+          tglStr = String(row[anomTglIdx] || "").trim();
+        }
+        const d = this.parseDate(tglStr);
+        const ts = d ? d.getTime() : NaN;
+        timestamps[i] = ts;
 
-      let tglStr = "";
-      if (anomManjiIdx < row.length) {
-        tglStr = String(row[anomManjiIdx] || "").trim();
+        if (String(row[0] || "").trim() !== "") {
+          fullCount++;
+          if (!Number.isNaN(ts) && ts > latestAnomMs) {
+            latestAnomMs = ts;
+          }
+        }
       }
-      if (!tglStr) {
-        tglStr = String(row[anomTglIdx] || "").trim();
-      }
-      const rowDate = this.parseDate(tglStr);
-      if (!rowDate) return true;
-      if (startObj && rowDate < startObj) return false;
-      if (endObj && rowDate > endObj) return false;
-      return true;
-    });
+      anomCacheEntry = {
+        key: anomKey,
+        timestamps,
+        fullAnomCount: fullCount,
+        latestAnomaliDateMs: latestAnomMs,
+      };
+      anomaliInvariantWeakCache.set(anomaliRows, anomCacheEntry);
+    }
 
-    const dataAnomRows = rawAnomRows.filter(row => {
-      // Filter only rows where the 'Anomali' column has the value 'ANOMALI' (case-insensitive)
+    const dataAnomRows: any[][] = [];
+    for (let i = 1; i < anomaliRows.length; i++) {
+      const row = anomaliRows[i];
+      if (!row || row.length === 0) continue;
+      const ts = anomCacheEntry.timestamps[i];
+      if (!Number.isNaN(ts)) {
+        if (startMs !== null && ts < startMs) continue;
+        if (endMs !== null && ts > endMs) continue;
+      }
       const anomValue = String(row[anomTypeIdx] || "").trim().toUpperCase();
-      return anomValue === "ANOMALI";
-    });
+      if (anomValue === "ANOMALI") {
+        dataAnomRows.push(row);
+      }
+    }
 
     const totalBaca = distinctAllWoRows.length;
-    const totalValid = distinctAllWoRows.filter(r => checkCctv(r[woIndices.cctv])).length;
     const tidakValid = totalBaca - totalValid;
     const totalPo = distinctAllPoRows.length;
-    const totalPoCctv = distinctAllPoRows.filter(r => checkCctv(r[poIndices.cctv])).length;
 
-    // Detect latest dates across all active-date rows
-    let latestWoDateObj: Date | null = null;
-    let latestCctvDateObj: Date | null = null;
-
-    allFilteredWoRows.forEach(row => {
-      const d = this.parseDate(row[woIndices.tglLapor]);
-      if (d) {
-        if (!latestWoDateObj || d > latestWoDateObj) {
-          latestWoDateObj = d;
-        }
-        if (checkCctv(row[woIndices.cctv])) {
-          if (!latestCctvDateObj || d > latestCctvDateObj) {
-            latestCctvDateObj = d;
-          }
-        }
-      }
-    });
-
-    let latestPoDateObj: Date | null = null;
-    const poTglIdx = findIndex(poHeaders, ["TGL", "Tgl Catat", "Tanggal PO"], 25);
-    allFilteredPoRows.forEach(row => {
-      const d = this.parseDate(row[poTglIdx]);
-      if (d) {
-        if (!latestPoDateObj || d > latestPoDateObj) {
-          latestPoDateObj = d;
-        }
-        if (checkCctv(row[poIndices.cctv])) {
-          if (!latestCctvDateObj || d > latestCctvDateObj) {
-            latestCctvDateObj = d;
-          }
-        }
-      }
-    });
-
-    const fullAnomRows = anomaliRows.slice(1).filter(row => {
-      return row && row.length > 0 && String(row[0] || "").trim() !== "";
-    });
-
-    let latestAnomaliDateObj: Date | null = null;
-    fullAnomRows.forEach(row => {
-      let tglStr = "";
-      if (anomManjiIdx < row.length) {
-        tglStr = String(row[anomManjiIdx] || "").trim();
-      }
-      if (!tglStr) {
-        tglStr = String(row[anomTglIdx] || "").trim();
-      }
-      const d = this.parseDate(tglStr);
-      if (d) {
-        if (!latestAnomaliDateObj || d > latestAnomaliDateObj) {
-          latestAnomaliDateObj = d;
-        }
-      }
-    });
-
-    const latestWoDate = this.formatDateIndo(latestWoDateObj);
-    const latestCctvDate = this.formatDateIndo(latestCctvDateObj);
-    const latestPoDate = this.formatDateIndo(latestPoDateObj);
-    const latestAnomaliDate = this.formatDateIndo(latestAnomaliDateObj);
+    const latestWoDate = this.formatDateIndo(latestWoDateMs !== -1 ? new Date(latestWoDateMs) : null);
+    const latestCctvDate = this.formatDateIndo(latestCctvDateMs !== -1 ? new Date(latestCctvDateMs) : null);
+    const latestPoDate = this.formatDateIndo(latestPoDateMs !== -1 ? new Date(latestPoDateMs) : null);
+    const latestAnomaliDate = this.formatDateIndo(anomCacheEntry.latestAnomaliDateMs !== -1 ? new Date(anomCacheEntry.latestAnomaliDateMs) : null);
 
     const rawTotalWo = allFilteredWoRows.length;
-    const rawTotalWoCctv = allFilteredWoRows.filter(r => checkCctv(r[woIndices.cctv])).length;
     const rawTotalPo = allFilteredPoRows.length;
-    const rawTotalPoCctv = allFilteredPoRows.filter(r => checkCctv(r[poIndices.cctv])).length;
     const rawTotalCctv = rawTotalWoCctv + rawTotalPoCctv;
 
     const summary = {
@@ -997,66 +1514,80 @@ export class GoogleSheetsService {
       totalCctv: rawTotalCctv,
       latestCctvDate,
       latestPoDate,
-      totalAnomali: fullAnomRows.length,
+      totalAnomali: anomCacheEntry.fullAnomCount,
       latestAnomaliDate,
     };
 
-    // RPT & RCT SLA averages
-    const rptValArray = distinctWoRows.map(row => parseFloat(String(row[woIndices.rpt]).replace(",", ".")) || 0);
-    const rctValArray = distinctWoRows.map(row => parseFloat(String(row[woIndices.rct]).replace(",", ".")) || 0);
-
-    const highestRpt = rptValArray.length > 0 ? rptValArray.reduce((max, v) => v > max ? v : max, 0) : 0;
-    const highestRct = rctValArray.length > 0 ? rctValArray.reduce((max, v) => v > max ? v : max, 0) : 0;
-
-    const countRptOver30 = rptValArray.filter(v => v >= 30).length;
-    const countRptOver45 = rptValArray.filter(v => v >= 45).length;
-
-    const avgRpt = rptValArray.length > 0 ? parseFloat((rptValArray.reduce((src, sum) => src + sum, 0) / rptValArray.length).toFixed(1)) : 0;
-    const avgRct = rctValArray.length > 0 ? parseFloat((rctValArray.reduce((src, sum) => src + sum, 0) / rctValArray.length).toFixed(1)) : 0;
-
-    const woOverSlaRptList: any[][] = distinctWoRows
-      .filter(row => (parseFloat(String(row[woIndices.rpt]).replace(",", ".")) || 0) >= 30)
-      .map(row => [
-        row[woIndices.noLaporan] || row[0] || "", // No Laporan
-        row[woIndices.tglLapor] || "", // Tanggal Lapor
-        row[woIndices.name] || "", // Nama Petugas
-        row[woIndices.rpt] || "", // RPT
-        row[woIndices.rct] || ""  // RCT
-      ]);
-
+    // Single-pass RPT & RCT SLA averages, shift distribution, and overshoot counters
+    const distinctWoLen = distinctWoRows.length;
+    const rctVals = new Float64Array(distinctWoLen);
+    let highestRpt = 0;
+    let highestRct = 0;
+    let countRptOver30 = 0;
+    let countRptOver45 = 0;
+    let sumRpt = 0;
+    let sumRct = 0;
+    const woOverSlaRptList: any[][] = [];
     const shiftsCounts: { [shift: string]: number } = { "SHIFT 1": 0, "SHIFT 2": 0, "SHIFT 3": 0 };
-    distinctWoRows.forEach(row => {
+    const rptOvershootByOfficer: { [name: string]: number } = {};
+    const ulpOverSlaCount: { [ulp: string]: number } = {};
+
+    for (let i = 0; i < distinctWoLen; i++) {
+      const row = distinctWoRows[i];
+      const rpt = parseFloat(String(row[woIndices.rpt]).replace(",", ".")) || 0;
+      const rct = parseFloat(String(row[woIndices.rct]).replace(",", ".")) || 0;
+      rctVals[i] = rct;
+
+      if (rpt > highestRpt) highestRpt = rpt;
+      if (rct > highestRct) highestRct = rct;
+      sumRpt += rpt;
+      sumRct += rct;
+
+      if (rpt >= 30) {
+        countRptOver30++;
+        if (rpt >= 45) countRptOver45++;
+        const name = String(row[woIndices.name] || "").trim();
+        woOverSlaRptList.push([
+          row[woIndices.noLaporan] || row[0] || "",
+          row[woIndices.tglLapor] || "",
+          row[woIndices.name] || "",
+          row[woIndices.rpt] || "",
+          row[woIndices.rct] || ""
+        ]);
+        if (name) {
+          rptOvershootByOfficer[name] = (rptOvershootByOfficer[name] || 0) + 1;
+        }
+        const ulp = this.cleanUlpName(row[woIndices.ulp]);
+        ulpOverSlaCount[ulp] = (ulpOverSlaCount[ulp] || 0) + 1;
+      }
+
       let shift = String(row[woIndices.shift] || "").trim().toUpperCase();
       if (shift === "PAGI") shift = "SHIFT 1";
-      if (shift === "SORE") shift = "SHIFT 2";
-      if (shift === "MALAM") shift = "SHIFT 3";
+      else if (shift === "SORE") shift = "SHIFT 2";
+      else if (shift === "MALAM") shift = "SHIFT 3";
       if (shift in shiftsCounts) {
         shiftsCounts[shift]++;
       }
-    });
+    }
+
+    const avgRpt = distinctWoLen > 0 ? parseFloat((sumRpt / distinctWoLen).toFixed(1)) : 0;
+    const avgRct = distinctWoLen > 0 ? parseFloat((sumRct / distinctWoLen).toFixed(1)) : 0;
 
     const shiftDistribution = Object.keys(shiftsCounts).map(name => ({
       name,
       value: shiftsCounts[name]
     }));
 
-    const rptOvershootByOfficer: { [name: string]: number } = {};
+    const rctSlaThreshold = highestRct >= 120 ? 120 : (highestRct >= 60 ? 60 : 30);
     const rctOvershootByOfficer: { [name: string]: number } = {};
-
-    // Dynamic RCT SLA Threshold selection to ensure data displays properly for both
-    // real datasets (where max RCT is 105) and mock datasets (where max RCT is 195)
-    const maxRctInDataSet = rctValArray.length > 0 ? Math.max(...rctValArray) : 0;
-    const rctSlaThreshold = maxRctInDataSet >= 120 ? 120 : (maxRctInDataSet >= 60 ? 60 : 30);
-
-    distinctWoRows.forEach(row => {
-      const name = String(row[woIndices.name] || "").trim();
-      if (!name) return;
-      const rpt = parseFloat(String(row[woIndices.rpt]).replace(",", ".")) || 0;
-      const rct = parseFloat(String(row[woIndices.rct]).replace(",", ".")) || 0;
-
-      if (rpt >= 30) rptOvershootByOfficer[name] = (rptOvershootByOfficer[name] || 0) + 1;
-      if (rct >= rctSlaThreshold) rctOvershootByOfficer[name] = (rctOvershootByOfficer[name] || 0) + 1;
-    });
+    for (let i = 0; i < distinctWoLen; i++) {
+      if (rctVals[i] >= rctSlaThreshold) {
+        const name = String(distinctWoRows[i][woIndices.name] || "").trim();
+        if (name) {
+          rctOvershootByOfficer[name] = (rctOvershootByOfficer[name] || 0) + 1;
+        }
+      }
+    }
 
     const officerOverSlaRpt = Object.keys(rptOvershootByOfficer).map(name => ({
       name,
@@ -1068,22 +1599,13 @@ export class GoogleSheetsService {
       count: rctOvershootByOfficer[name]
     })).sort((a,b) => b.count - a.count).slice(0, 5);
 
-    const ulpOverSlaCount: { [ulp: string]: number } = {};
-    distinctWoRows.forEach(row => {
-      const ulp = this.cleanUlpName(row[woIndices.ulp]);
-      const rpt = parseFloat(String(row[woIndices.rpt]).replace(",", ".")) || 0;
-      if (rpt >= 30) {
-        ulpOverSlaCount[ulp] = (ulpOverSlaCount[ulp] || 0) + 1;
-      }
-    });
-
     const overSlaUlpDistribution = Object.keys(ulpOverSlaCount).map(name => ({
       name,
       value: ulpOverSlaCount[name]
     }));
 
     const overSla: OverSLAData = {
-      totalGangguan: distinctWoRows.length,
+      totalGangguan: distinctWoLen,
       highestRpt,
       highestRct,
       countRptOver30,
@@ -1139,75 +1661,82 @@ export class GoogleSheetsService {
       else noRating++;
     });
 
-    const mapRowToRatingList = (row: any[]) => {
-      const noLaporan = String(row[13] || "").trim();
-      const docs = dataWoRows
-        .filter(r => String(r[13] || "").trim() === noLaporan)
-        .map(r => String(r[woIndices.name] || "").trim())
-        .filter(Boolean);
-      const uniqueDocs = Array.from(new Set(docs));
-      const officersStr = uniqueDocs.join(", ") || String(row[woIndices.name] || "");
+    // O(N) single-pass lookup for Rating officers per No Laporan
+    const woOfficersByNoLaporan = new Map<string, string[]>();
+    const officerToUlpRatingMap = new Map<string, string>();
+    const officerToReguRatingMap = new Map<string, string>();
 
-      return [
+    for (let i = 0; i < dataWoRows.length; i++) {
+      const r = dataWoRows[i];
+      const name = String(r[woIndices.name] || "").trim();
+      if (name) {
+        if (!officerToUlpRatingMap.has(name)) {
+          officerToUlpRatingMap.set(name, this.cleanUlpName(r[woIndices.ulp]));
+        }
+        if (!officerToReguRatingMap.has(name)) {
+          officerToReguRatingMap.set(name, String(r[9] || "REGU ALFA").trim().toUpperCase());
+        }
+      }
+      const code = String(r[13] || "").trim();
+      if (code && name) {
+        let list = woOfficersByNoLaporan.get(code);
+        if (!list) {
+          woOfficersByNoLaporan.set(code, [name]);
+        } else if (!list.includes(name)) {
+          list.push(name);
+        }
+      }
+    }
+
+    const totalWoPlnMobileList: any[][] = [];
+    const rating5List: any[][] = [];
+    const rating34List: any[][] = [];
+    const rating12List: any[][] = [];
+    const noRatingList: any[][] = [];
+    const officerRatingsMap: { [name: string]: { totalPM: number; r5: number; r34: number; r12: number; none: number } } = {};
+
+    for (let i = 0; i < plnMobileRows.length; i++) {
+      const row = plnMobileRows[i];
+      const noLaporan = String(row[13] || "").trim();
+      const rate = String(row[woIndices.rating] || "").trim();
+      const uniqueAssigned = woOfficersByNoLaporan.get(noLaporan) || [];
+      const officersStr = uniqueAssigned.length > 0 ? uniqueAssigned.join(", ") : String(row[woIndices.name] || "");
+
+      const mappedTuple = [
         row[13] || "",
         row[woIndices.tglLapor] || "",
         officersStr,
         this.cleanUlpName(row[woIndices.ulp]),
-        String(row[woIndices.rating] || "").trim() || "-",
+        rate || "-",
         String(row[woIndices.source] || "").trim(),
         String(row[woIndices.regu] || "REGU ALFA").trim().toUpperCase()
       ];
-    };
 
-    const totalWoPlnMobileList = plnMobileRows.map(mapRowToRatingList);
-    const rating5List = plnMobileRows.filter(row => String(row[woIndices.rating]).trim() === "5").map(mapRowToRatingList);
-    const rating34List = plnMobileRows.filter(row => {
-      const r = String(row[woIndices.rating]).trim();
-      return r === "3" || r === "4";
-    }).map(mapRowToRatingList);
-    const rating12List = plnMobileRows.filter(row => {
-      const r = String(row[woIndices.rating]).trim();
-      return r === "1" || r === "2";
-    }).map(mapRowToRatingList);
-    const noRatingList = plnMobileRows.filter(row => !String(row[woIndices.rating]).trim()).map(mapRowToRatingList);
-
-    // Officers ratings details Map
-    const officerRatingsMap: { [name: string]: { totalPM: number; r5: number; r34: number; r12: number; none: number } } = {};
-    const officerToUlpRatingMap = new Map<string, string>();
-    const officerToReguRatingMap = new Map<string, string>();
-
-    dataWoRows.forEach(row => {
-      const name = String(row[woIndices.name] || "").trim();
-      const ulp = this.cleanUlpName(row[woIndices.ulp]);
-      const regu = String(row[9] || "REGU ALFA").trim().toUpperCase();
-
-      if (name) {
-        if (!officerToUlpRatingMap.has(name)) officerToUlpRatingMap.set(name, ulp);
-        if (!officerToReguRatingMap.has(name)) officerToReguRatingMap.set(name, regu);
+      totalWoPlnMobileList.push(mappedTuple);
+      if (rate === "5") {
+        rating5List.push(mappedTuple);
+      } else if (rate === "3" || rate === "4") {
+        rating34List.push(mappedTuple);
+      } else if (rate === "1" || rate === "2") {
+        rating12List.push(mappedTuple);
+      } else {
+        noRatingList.push(mappedTuple);
       }
-    });
 
-    plnMobileRows.forEach(row => {
-      const noLaporan = String(row[13] || "").trim();
-      const rate = String(row[woIndices.rating] || "").trim();
-
-      const assigned = dataWoRows
-        .filter(r => String(r[13] || "").trim() === noLaporan)
-        .map(r => String(r[woIndices.name] || "").trim())
-        .filter(Boolean);
-      const uniqueAssigned = Array.from(new Set(assigned));
-
-      uniqueAssigned.forEach(name => {
-        if (!officerRatingsMap[name]) {
-          officerRatingsMap[name] = { totalPM: 0, r5: 0, r34: 0, r12: 0, none: 0 };
+      for (let j = 0; j < uniqueAssigned.length; j++) {
+        const name = uniqueAssigned[j];
+        let entry = officerRatingsMap[name];
+        if (!entry) {
+          entry = { totalPM: 0, r5: 0, r34: 0, r12: 0, none: 0 };
+          officerRatingsMap[name] = entry;
         }
-        officerRatingsMap[name].totalPM++;
-        if (rate === "5") officerRatingsMap[name].r5++;
-        else if (rate === "3" || rate === "4") officerRatingsMap[name].r34++;
-        else if (rate === "1" || rate === "2") officerRatingsMap[name].r12++;
-        else officerRatingsMap[name].none++;
-      });
-    });
+        entry.totalPM++;
+        if (rate === "5") entry.r5++;
+        else if (rate === "3" || rate === "4") entry.r34++;
+        else if (rate === "1" || rate === "2") entry.r12++;
+        else entry.none++;
+      }
+    }
 
     const officerRatings: OfficerRating[] = Object.keys(officerRatingsMap).map(name => {
       const o = officerRatingsMap[name];
@@ -1442,7 +1971,7 @@ export class GoogleSheetsService {
       officerDistribution: Object.keys(officerAnoms).map(name => ({ name, count: officerAnoms[name] }))
     };
 
-    return {
+    const compiledResult: DashboardData = {
       officerPerformance,
       ulpPerformance,
       reguPerformance,
@@ -1467,6 +1996,22 @@ export class GoogleSheetsService {
       woIndices,
       poIndices
     };
+
+    if (compiledResultCache.length >= MAX_COMPILED_CACHE) {
+      compiledResultCache.shift();
+    }
+    compiledResultCache.push({
+      key: cacheKey,
+      woRows,
+      poRows,
+      anomaliRows,
+      vccRows,
+      reguRows,
+      petugasRows,
+      data: compiledResult,
+    });
+
+    return compiledResult;
   }
 
   /**
@@ -1482,24 +2027,27 @@ export class GoogleSheetsService {
     const woRows: any[][] = [];
     const poRows: any[][] = [];
 
-    if (woUrl) {
-      const response = await fetch(`/api/sheets?customUrl=${encodeURIComponent(woUrl)}`);
-      if (!response.ok) {
-        throw new Error(`Google Sheet WO custom fetch via proxy failed with status ${response.status}`);
-      }
-      const csvText = await response.text();
-      const parsedCsv = Papa.parse(csvText, { header: false, skipEmptyLines: true }).data as any[][];
-      if (parsedCsv.length > 0) woRows.push(...parsedCsv);
-    }
-
-    if (poUrl) {
-      const response = await fetch(`/api/sheets?customUrl=${encodeURIComponent(poUrl)}`);
-      if (!response.ok) {
-        throw new Error(`Google Sheet PO custom fetch via proxy failed with status ${response.status}`);
-      }
-      const csvText = await response.text();
-      const parsedCsv = Papa.parse(csvText, { header: false, skipEmptyLines: true }).data as any[][];
-      if (parsedCsv.length > 0) poRows.push(...parsedCsv);
+    if (woUrl || poUrl) {
+      const [parsedWo, parsedPo] = await Promise.all([
+        woUrl
+          ? fetch(`/api/sheets?customUrl=${encodeURIComponent(woUrl)}`).then(async (response) => {
+              if (!response.ok) {
+                throw new Error(`Google Sheet WO custom fetch via proxy failed with status ${response.status}`);
+              }
+              return parseCsvAsync(await response.text());
+            })
+          : Promise.resolve([]),
+        poUrl
+          ? fetch(`/api/sheets?customUrl=${encodeURIComponent(poUrl)}`).then(async (response) => {
+              if (!response.ok) {
+                throw new Error(`Google Sheet PO custom fetch via proxy failed with status ${response.status}`);
+              }
+              return parseCsvAsync(await response.text());
+            })
+          : Promise.resolve([]),
+      ]);
+      if (parsedWo.length > 0) woRows.push(...parsedWo);
+      if (parsedPo.length > 0) poRows.push(...parsedPo);
     }
 
     if (woRows.length === 0 && poRows.length === 0) {

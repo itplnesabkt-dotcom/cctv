@@ -8,7 +8,7 @@ interface POUP3CardProps {
   onDetailClick?: (isCctv: boolean) => void;
 }
 
-export const POUP3Card: React.FC<POUP3CardProps> = ({ totalPo, totalPoCctv, onDetailClick }) => {
+export const POUP3Card: React.FC<POUP3CardProps> = React.memo(({ totalPo, totalPoCctv, onDetailClick }) => {
   const percent = totalPo === 0 ? 100 : Math.round((totalPoCctv / totalPo) * 100);
 
   return (
@@ -82,4 +82,4 @@ export const POUP3Card: React.FC<POUP3CardProps> = ({ totalPo, totalPoCctv, onDe
       </div>
     </div>
   );
-};
+});
